@@ -121,6 +121,13 @@ export class AuthService {
           }
         }
       } else {
+        if (!user.lastLoginAt && this.leaveAllocationService.isPartTimeHourlyConsultant(user.employmentType)) {
+          try {
+            await this.leaveAllocationService.initialize(Number(user.id));
+          } catch (error) {
+            this.logger.error(`Leave allocation failed for user ${user.id}: ${error instanceof Error ? error.message : error}`);
+          }
+        }
         targetLastLoginAt = now;
       }
     } else {

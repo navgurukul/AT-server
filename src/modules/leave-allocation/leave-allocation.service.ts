@@ -4,6 +4,7 @@ import { and, eq, inArray, gte, lte } from 'drizzle-orm';
 import { DatabaseService } from '../../database/database.service';
 import {
   usersTable,
+  leaveTypesTable,
   leavePoliciesTable,
   leaveBalancesTable,
   leaveAllocationLogsTable,
@@ -96,6 +97,101 @@ export class LeaveAllocationService {
     return validDoj && validEmploymentType;
   }
 
+  /**
+   * Check whether the employment type is Part Time/Hourly Consultant.
+   */
+  isPartTimeHourlyConsultant(employmentType?: string | null): boolean {
+    return (
+      typeof employmentType === 'string' &&
+      employmentType.trim().toUpperCase() === 'PART TIME/HOURLY CONSULTANT'
+    );
+  }
+
+  private async initializePartTimeConsultantBalances(user: {
+    id: number;
+    orgId: number;
+    dateOfJoining: string | Date | null;
+  }) {
+    const db = this.databaseService.connection;
+    const leaveTypes = await db
+      .select({ id: leaveTypesTable.id })
+      .from(leaveTypesTable)
+      .where(eq(leaveTypesTable.orgId, user.orgId));
+
+    if (leaveTypes.length === 0) {
+      this.logger.warn(
+        `Skip Part Time/Hourly Consultant leave balance initialization: No leave types configured for org ${user.orgId}`,
+      );
+      return { success: true, message: 'Skipped: No leave types found.' };
+    }
+
+    const parsedDoj = user.dateOfJoining ? getYYYYMMDD(user.dateOfJoining) : '';
+    const asOfDate = /^\d{4}-\d{2}-\d{2}$/.test(parsedDoj)
+      ? parsedDoj
+      : getYYYYMMDD(new Date());
+
+    try {
+      await db.transaction(async (tx) => {
+        const existingBalances = await tx
+          .select({ leaveTypeId: leaveBalancesTable.leaveTypeId })
+          .from(leaveBalancesTable)
+          .where(eq(leaveBalancesTable.userId, user.id));
+
+        const existingLeaveTypeIds = new Set(
+          existingBalances.map((balance) => balance.leaveTypeId),
+        );
+
+        for (const leaveType of leaveTypes) {
+          if (existingLeaveTypeIds.has(leaveType.id)) {
+            continue;
+          }
+
+          await tx.insert(leaveBalancesTable).values({
+            userId: user.id,
+            leaveTypeId: leaveType.id,
+            allocatedHours: '0.00',
+            balanceHours: '0.00',
+            bookedHours: '0.00',
+            pendingHours: '0.00',
+            asOfDate,
+          });
+        }
+
+        const [existingLog] = await tx
+          .select({ id: leaveAllocationLogsTable.id })
+          .from(leaveAllocationLogsTable)
+          .where(
+            and(
+              eq(leaveAllocationLogsTable.userId, user.id),
+              eq(leaveAllocationLogsTable.allocationType, 'DAY_1'),
+            ),
+          )
+          .limit(1);
+
+        if (!existingLog) {
+          await tx.insert(leaveAllocationLogsTable).values({
+            userId: user.id,
+            allocationType: 'DAY_1',
+            processedAt: new Date(),
+          });
+        }
+      });
+
+      return {
+        success: true,
+        message: 'Processed Part Time/Hourly Consultant: initialized 0 leave balances for all leave types.',
+      };
+    } catch (txError: any) {
+      if (txError && txError.code === '23505' && txError.constraint === 'uq_leave_allocation_log') {
+        this.logger.log(
+          `Concurrent DAY_1 log insertion detected for Part Time/Hourly Consultant user ${user.id}. Exiting successfully.`,
+        );
+        return { success: true, message: 'Allocation already processed concurrently.' };
+      }
+      throw txError;
+    }
+  }
+
   async initialize(userId: number) {
     const db = this.databaseService.connection;
 
@@ -112,6 +208,10 @@ export class LeaveAllocationService {
       .from(usersTable)
       .where(eq(usersTable.id, userId))
       .limit(1);
+
+    if (user && this.isPartTimeHourlyConsultant(user.employmentType)) {
+      return this.initializePartTimeConsultantBalances(user);
+    }
 
     // Step 2: Validate Required Fields
     if (!user || !this.hasRequiredFieldsForAllocation(user)) {

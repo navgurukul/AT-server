@@ -123,7 +123,16 @@ export class UsersService {
     const page = params.page && params.page > 0 ? params.page : 1;
     const offset = (page - 1) * limit;
 
-    const filters = [];
+    const todayStr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+    }).format(new Date());
+
+    const filters = [
+      or(
+        isNull(usersTable.dateOfExit),
+        gte(usersTable.dateOfExit, todayStr),
+      ),
+    ];
 
     if (params.managerId) {
       filters.push(eq(usersTable.managerId, params.managerId));
