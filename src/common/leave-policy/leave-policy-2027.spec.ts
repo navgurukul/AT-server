@@ -3,12 +3,15 @@ import { test } from 'node:test';
 
 import {
   Person,
+  casualCarryLimitDays,
   entitlementDays,
   internLeaveMonths,
   isLeavePolicyOn,
   isProbationDone,
   leaveKindOf,
+  leaveYearStart,
   privilegeDaysForJoiner,
+  splitAtLimit,
   staffKindOf,
   wellnessDaysForJoiner,
 } from './leave-policy-2027';
@@ -139,4 +142,30 @@ test('intern leave is added at the start of each month, from January 2027', () =
   assert.deepEqual(months('2027-01-01'), ['2027-01']);
   assert.deepEqual(months('2027-03-01'), ['2027-01', '2027-02', '2027-03']);
   assert.deepEqual(months('2027-02-10', '2027-01-20'), ['2027-02']);
+});
+
+test('leave years start on 1 January, the first one with the policy', () => {
+  assert.equal(leaveYearStart('2027-01-01'), '2027-01-01');
+  assert.equal(leaveYearStart('2027-12-31'), '2027-01-01');
+  assert.equal(leaveYearStart('2028-01-01'), '2028-01-01');
+  process.env.LEAVE_POLICY_2027_FROM = '2026-12-01';
+  assert.equal(leaveYearStart('2026-12-20'), '2026-12-01');
+  assert.equal(leaveYearStart('2027-01-01'), '2027-01-01');
+  delete process.env.LEAVE_POLICY_2027_FROM;
+});
+
+test('unused leave moves up to the limit, and a negative balance moves nothing', () => {
+  assert.deepEqual(splitAtLimit(10, 5), { carried: 5, above: 5 });
+  assert.deepEqual(splitAtLimit(2.5, 5), { carried: 2.5, above: 0 });
+  assert.deepEqual(splitAtLimit(0, 5), { carried: 0, above: 0 });
+  assert.deepEqual(splitAtLimit(-3, 5), { carried: 0, above: 0 });
+});
+
+test('casual leave from before the policy lapses unless LEAVE_CASUAL_CARRY_DAYS is set', () => {
+  assert.equal(casualCarryLimitDays(), 0);
+  process.env.LEAVE_CASUAL_CARRY_DAYS = '5';
+  assert.equal(casualCarryLimitDays(), 5);
+  process.env.LEAVE_CASUAL_CARRY_DAYS = 'five';
+  assert.equal(casualCarryLimitDays(), 0);
+  delete process.env.LEAVE_CASUAL_CARRY_DAYS;
 });

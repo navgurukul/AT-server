@@ -26,6 +26,16 @@ export function isLeavePolicyOn(now: Date = new Date()): boolean {
   return todayInIndia(now) >= leavePolicyStart();
 }
 
+/**
+ * The first day of the leave year that a day belongs to. Leave years run from 1 January, except
+ * that the first one starts with the policy.
+ */
+export function leaveYearStart(day: string): string {
+  const january = `${day.slice(0, 4)}-01-01`;
+  const policyStart = leavePolicyStart();
+  return january > policyStart ? january : policyStart;
+}
+
 // ---------------------------------------------------------------------------
 // Who is who
 
@@ -215,6 +225,29 @@ export function entitlementDays(kind: LeaveKind, person: Person): number {
     }
   }
   return FROM_DAY_ONE[person.staff][kind] ?? 0;
+}
+
+// ---------------------------------------------------------------------------
+// Year end
+
+/** Unused privilege leave moves to the next year up to this many days. The rest is paid out. */
+export const PRIVILEGE_CARRY_LIMIT_DAYS = 30;
+
+/**
+ * How many unused casual leave days from before the policy move into the new leave. PnC has not
+ * decided this, so it is a setting: LEAVE_CASUAL_CARRY_DAYS. Unset means none. It can be set
+ * after the policy has started too; the next run of the job then moves the days.
+ */
+export function casualCarryLimitDays(): number {
+  const days = Number((process.env.LEAVE_CASUAL_CARRY_DAYS ?? '').trim() || 0);
+  return Number.isFinite(days) && days > 0 ? days : 0;
+}
+
+/** Splits an unused balance into what moves to the next year and what is above the limit. */
+export function splitAtLimit(unused: number, limit: number): { carried: number; above: number } {
+  const left = Math.max(0, unused);
+  const carried = Math.min(left, limit);
+  return { carried, above: left - carried };
 }
 
 const addDays = (day: string, days: number): string => {

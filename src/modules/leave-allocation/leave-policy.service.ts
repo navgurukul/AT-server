@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { and, desc, eq, gte, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from 'drizzle-orm';
 
 import {
   AFTER_PROBATION_KINDS,
@@ -8,8 +8,10 @@ import {
   LeaveKind,
   NEW_LEAVE_TYPES,
   PER_EVENT,
+  PRIVILEGE_CARRY_LIMIT_DAYS,
   Person,
   StaffKind,
+  casualCarryLimitDays,
   entitlementDays,
   internLeaveMonths,
   isAlumni,
@@ -17,6 +19,8 @@ import {
   isProbationDone,
   leaveKindOf,
   leavePolicyStart,
+  leaveYearStart,
+  splitAtLimit,
   staffKindOf,
   todayInIndia,
 } from '../../common/leave-policy/leave-policy-2027';
@@ -45,6 +49,7 @@ const STARTED: Record<'employee' | 'intern' | 'consultant', string> = {
 };
 const PROBATION_LOG = 'POLICY27_PROBATION';
 const internMonthLog = (month: string) => `INTERN_${month}`;
+const yearLog = (yearStart: string) => `YEAR_${yearStart.slice(0, 4)}`;
 
 type Tx = DatabaseService['connection'];
 type TypesByKind = Map<LeaveKind, number>;
@@ -73,6 +78,14 @@ export interface LeavePolicyReport {
   casualRequestsMoved: number[];
   /** People whose leave already requested is more than they now get. It stays approved. */
   moreRequestedThanAllowed: Array<{ userId: number; leave: LeaveKind; hours: number }>;
+  /** People whose leave was closed for the old year and given again for the new one. */
+  yearsClosed: number;
+  /** Unused leave that moved into the new year in this run. */
+  carriedForward: Array<{ userId: number; leave: LeaveKind; hours: number }>;
+  /** Unused privilege leave above the limit. PnC pays this with the January salary. */
+  toPayOut: Array<{ userId: number; hours: number }>;
+  /** Balances below zero at the end of the year. Nothing moves from these. */
+  negativeBalances: Array<{ userId: number; leave: LeaveKind; hours: number }>;
   /** People the job left alone. Someone has to look at these. */
   skipped: Array<{ userId: number; employmentType: string | null; reason: string }>;
   /** Leave types whose balances it never changes. A yearly leave listed here is a mistake. */
@@ -89,6 +102,10 @@ const emptyReport = (dryRun: boolean, today: string): LeavePolicyReport => ({
   internsNowEmployees: [],
   casualRequestsMoved: [],
   moreRequestedThanAllowed: [],
+  yearsClosed: 0,
+  carriedForward: [],
+  toPayOut: [],
+  negativeBalances: [],
   skipped: [],
   otherLeaveTypes: [],
 });
@@ -102,7 +119,8 @@ class DryRunDone extends Error {}
  *
  * On the first run from the day the policy starts, it keeps everyone's old balances in
  * leave_balance_closings and gives them their new leave. After that it handles people who join,
- * finish probation or go from intern to employee, and adds the monthly intern leave.
+ * finish probation or go from intern to employee, and adds the monthly intern leave. On the first
+ * run of every later year it closes the old year and gives everyone their leave again.
  */
 @Injectable()
 export class LeavePolicyService {
@@ -128,11 +146,15 @@ export class LeavePolicyService {
 
   /**
    * Runs the job for every organisation, all or nothing. A dry run does the same work, undoes
-   * it, and returns what would have happened. It works before the policy starts too.
+   * it, and returns what would have happened. It works before the policy starts too, and for any
+   * later day (`on`), such as the next 1 January.
    */
-  async run(options: { dryRun: boolean }): Promise<LeavePolicyReport> {
+  async run(options: { dryRun: boolean; on?: string }): Promise<LeavePolicyReport> {
     const policyStart = leavePolicyStart();
-    let today = todayInIndia();
+    if (options.on && !options.dryRun) {
+      throw new BadRequestException('Only a preview can be made for another day');
+    }
+    let today = options.on ?? todayInIndia();
     if (today < policyStart) {
       if (!options.dryRun) {
         throw new BadRequestException(`The 2027 leave policy starts on ${policyStart}`);
@@ -323,7 +345,13 @@ export class LeavePolicyService {
       if (!(await this.start(tx, user, staff, types, today, report))) {
         return skip('Joining date is missing');
       }
-    } else if (!startedAs.includes(staff)) {
+    } else {
+      const becomesEmployee = staff === 'employee' && !startedAs.includes('employee');
+      if (startedAs.includes(staff) || (becomesEmployee && startedAs.includes('intern'))) {
+        await this.startYear(tx, user, becomesEmployee ? 'intern' : staff, types, today, logs, report);
+      }
+    }
+    if (startedAs.length > 0 && !startedAs.includes(staff)) {
       if (staff === 'employee' && startedAs.includes('intern')) {
         await this.internBecomesEmployee(tx, user, types, today);
         report.internsNowEmployees.push(user.id);
@@ -331,6 +359,8 @@ export class LeavePolicyService {
         return skip(`Was ${startedAs.join(' and ')}, now ${staff}: leave has to be set by hand`);
       }
     }
+
+    await this.carryCasual(tx, user, staff, types, today, report);
 
     if (
       staff === 'employee' &&
@@ -380,7 +410,7 @@ export class LeavePolicyService {
     today: string,
     report: LeavePolicyReport,
   ): Promise<boolean> {
-    const policyStart = leavePolicyStart();
+    const yearStart = leaveYearStart(today);
     const person = this.personOf(user, staff, today);
 
     if (!user.dateOfJoining) {
@@ -391,7 +421,7 @@ export class LeavePolicyService {
         .where(eq(leaveBalancesTable.userId, user.id))
         .limit(1);
       if (!balance) return false;
-    } else if (user.dateOfJoining >= policyStart) {
+    } else if (user.dateOfJoining >= yearStart) {
       person.share = await this.shareFrom(user.orgId, user.dateOfJoining);
     }
 
@@ -407,7 +437,7 @@ export class LeavePolicyService {
             eq(leaveRequestsTable.userId, user.id),
             eq(leaveRequestsTable.leaveTypeId, casual),
             inArray(leaveRequestsTable.state, ['pending', 'approved']),
-            gte(leaveRequestsTable.startDate, new Date(policyStart)),
+            gte(leaveRequestsTable.startDate, new Date(leavePolicyStart())),
           ),
         )
         .returning({
@@ -420,7 +450,7 @@ export class LeavePolicyService {
     }
 
     for (const [kind, leaveTypeId] of types) {
-      await this.close(tx, user.id, leaveTypeId);
+      await this.close(tx, user.id, leaveTypeId, yearStart);
       // Probation leaves are given by their own step, so that it happens once.
       const days =
         staff === 'employee' && AFTER_PROBATION_KINDS.includes(kind)
@@ -435,12 +465,124 @@ export class LeavePolicyService {
     }
 
     await this.log(tx, user.id, STARTED[staff]);
+    await this.log(tx, user.id, yearLog(yearStart));
     // The sign-in flow looks for this one.
     await this.log(tx, user.id, 'DAY_1');
 
     const counter = { employee: 'employees', intern: 'interns', consultant: 'consultants' } as const;
     report.people[counter[staff]] += 1;
     return true;
+  }
+
+  /**
+   * The first run of a new leave year: closes the old year and gives this person their leave for
+   * the new one. Unused privilege leave moves along up to the limit, and what is above it is paid
+   * out. Everything else lapses. Intern leave is left alone: it runs for the whole internship.
+   */
+  private async startYear(
+    tx: Tx,
+    user: PolicyUser,
+    staff: 'employee' | 'intern' | 'consultant',
+    types: TypesByKind,
+    today: string,
+    logs: Set<string>,
+    report: LeavePolicyReport,
+  ) {
+    const yearStart = leaveYearStart(today);
+    if (yearStart === leavePolicyStart() || logs.has(yearLog(yearStart))) return;
+
+    const person = this.personOf(user, staff, today);
+    for (const [kind, leaveTypeId] of types) {
+      if (kind === 'intern' || kind === 'casual') continue;
+
+      const closing = await this.close(tx, user.id, leaveTypeId, yearStart);
+      const unused = Number(closing?.balanceHours ?? 0);
+      if (unused < 0) report.negativeBalances.push({ userId: user.id, leave: kind, hours: unused });
+
+      let carriedHours = 0;
+      if (closing && staff === 'employee' && kind === 'privilege') {
+        const limit = PRIVILEGE_CARRY_LIMIT_DAYS * HOURS_PER_DAY;
+        const { carried, above } = splitAtLimit(unused, limit);
+        carriedHours = carried;
+        await tx
+          .update(leaveBalanceClosingsTable)
+          .set({
+            balanceHours: this.hours(unused - carried - above),
+            carryLimitHours: this.hours(limit),
+            carriedHours: this.hours(carried),
+            paidOutHours: this.hours(above),
+            carriedToLeaveTypeId: leaveTypeId,
+            updatedAt: new Date(),
+          })
+          .where(eq(leaveBalanceClosingsTable.id, closing.id));
+        if (carried > 0) report.carriedForward.push({ userId: user.id, leave: kind, hours: carried });
+        if (above > 0) report.toPayOut.push({ userId: user.id, hours: above });
+      }
+
+      const days = entitlementDays(kind, person) + carriedHours / HOURS_PER_DAY;
+      const over = await this.setEntitlement(tx, user, types, kind, days, today);
+      if (over > 0) {
+        report.moreRequestedThanAllowed.push({ userId: user.id, leave: kind, hours: over });
+      }
+    }
+    await this.log(tx, user.id, yearLog(yearStart));
+    report.yearsClosed += 1;
+  }
+
+  /**
+   * Moves unused casual leave from before the policy into privilege leave (intern leave for
+   * interns), up to LEAVE_CASUAL_CARRY_DAYS. Each run moves only what has not moved yet, so the
+   * setting can also be turned on or raised later.
+   */
+  private async carryCasual(
+    tx: Tx,
+    user: PolicyUser,
+    staff: 'employee' | 'intern' | 'consultant',
+    types: TypesByKind,
+    today: string,
+    report: LeavePolicyReport,
+  ) {
+    const limit = casualCarryLimitDays() * HOURS_PER_DAY;
+    const casual = types.get('casual');
+    const target = types.get(staff === 'intern' ? 'intern' : 'privilege');
+    if (limit === 0 || staff === 'consultant' || !casual || !target) return;
+
+    const [closing] = await tx
+      .select()
+      .from(leaveBalanceClosingsTable)
+      .where(
+        and(
+          eq(leaveBalanceClosingsTable.userId, user.id),
+          eq(leaveBalanceClosingsTable.leaveTypeId, casual),
+        ),
+      )
+      .orderBy(asc(leaveBalanceClosingsTable.closedOn))
+      .limit(1);
+    if (!closing) return;
+
+    const unused = Number(closing.balanceHours);
+    const firstTime = closing.carryLimitHours === null;
+    if (unused < 0 && firstTime) {
+      report.negativeBalances.push({ userId: user.id, leave: 'casual', hours: unused });
+    }
+    const already = Number(closing.carriedHours);
+    const { carried } = splitAtLimit(unused, Math.max(0, limit - already));
+    if (carried === 0 && !firstTime) return;
+
+    await tx
+      .update(leaveBalanceClosingsTable)
+      .set({
+        balanceHours: this.hours(unused - carried),
+        carryLimitHours: this.hours(limit),
+        carriedHours: this.hours(already + carried),
+        carriedToLeaveTypeId: target,
+        updatedAt: new Date(),
+      })
+      .where(eq(leaveBalanceClosingsTable.id, closing.id));
+    if (carried > 0) {
+      await this.addHours(tx, user.id, target, carried / HOURS_PER_DAY, today);
+      report.carriedForward.push({ userId: user.id, leave: 'casual', hours: carried });
+    }
   }
 
   private async shareFrom(orgId: number, joined: string): Promise<NonNullable<Person['share']>> {
@@ -477,30 +619,32 @@ export class LeavePolicyService {
   }
 
   /**
-   * Copies a balance into leave_balance_closings, without the requests for days under the new
-   * policy: those count against the new balance.
+   * Copies a balance into leave_balance_closings, without the requests for days in the new year:
+   * those count against the new balance.
    */
-  private async close(tx: Tx, userId: number, leaveTypeId: number) {
+  private async close(tx: Tx, userId: number, leaveTypeId: number, yearStart: string) {
     const row = await this.currentBalance(tx, userId, leaveTypeId);
-    if (!row) return;
-    const ahead = await this.requestedUnderPolicy(tx, userId, leaveTypeId);
-    await tx
+    if (!row) return undefined;
+    const ahead = await this.requestedFrom(tx, userId, leaveTypeId, yearStart);
+    const [closing] = await tx
       .insert(leaveBalanceClosingsTable)
       .values({
         userId,
         leaveTypeId,
-        closedOn: leavePolicyStart(),
+        closedOn: yearStart,
         bookedHours: this.hours(Math.max(0, Number(row.bookedHours) - ahead.booked)),
         pendingHours: this.hours(Math.max(0, Number(row.pendingHours) - ahead.pending)),
         balanceHours: this.hours(Number(row.balanceHours) + ahead.booked + ahead.pending),
         allocatedHours: row.allocatedHours,
       })
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .returning();
+    return closing;
   }
 
   /**
-   * Sets what someone gets of one leave, minus what they have already asked for under the new
-   * policy. Returns the hours they asked for beyond it; those stay approved.
+   * Sets what someone gets of one leave, minus what they have already asked for in this leave
+   * year. Returns the hours they asked for beyond it; those stay approved.
    */
   private async setEntitlement(
     tx: Tx,
@@ -515,7 +659,7 @@ export class LeavePolicyService {
 
     const entitled = days * HOURS_PER_DAY;
     const row = await this.currentBalance(tx, user.id, leaveTypeId);
-    const ahead = await this.requestedUnderPolicy(tx, user.id, leaveTypeId);
+    const ahead = await this.requestedFrom(tx, user.id, leaveTypeId, leaveYearStart(today));
     const used = ahead.booked + ahead.pending;
     if (!row && entitled === 0 && used === 0) return 0;
 
@@ -613,8 +757,8 @@ export class LeavePolicyService {
     return row;
   }
 
-  /** Hours asked for on or after the day the policy starts. The first day of leave decides. */
-  private async requestedUnderPolicy(tx: Tx, userId: number, leaveTypeId: number) {
+  /** Hours asked for on or after a day. The first day of leave decides. */
+  private async requestedFrom(tx: Tx, userId: number, leaveTypeId: number, from: string) {
     const rows = await tx
       .select({
         state: leaveRequestsTable.state,
@@ -626,7 +770,7 @@ export class LeavePolicyService {
           eq(leaveRequestsTable.userId, userId),
           eq(leaveRequestsTable.leaveTypeId, leaveTypeId),
           inArray(leaveRequestsTable.state, ['pending', 'approved']),
-          gte(leaveRequestsTable.startDate, new Date(leavePolicyStart())),
+          gte(leaveRequestsTable.startDate, new Date(from)),
         ),
       )
       .groupBy(leaveRequestsTable.state);

@@ -40,8 +40,20 @@ version and the run turns red.
 The rules (days, who gets what, comp-off) are in `src/common/leave-policy` and
 `src/modules/leaves/rules`. Run `npm test` after changing them.
 
-Not built yet: what happens to unused leave on 31 December 2027 (carrying privilege leave forward,
-paying out days above 30, wellness leave lapsing).
+**Unused 2026 casual leave** lapses unless `LEAVE_CASUAL_CARRY_DAYS` is set in the server's settings.
+With `5`, up to 5 days move into privilege leave (intern leave for interns). It can also be set after
+1 January: the next nightly run moves the days.
+
+**Every later 1 January** the same job closes the old year: up to 30 days of unused privilege leave
+move on, the rest is listed for PnC to pay out, and wellness and special leave start again. Preview
+it at `GET /api/v1/leave-allocation/policy/preview?on=2028-01-01`. The result is kept in
+`leave_balance_closings` (`carried_hours`, `paid_out_hours`).
+
+Done by hand: paying someone for privilege leave they asked to cash out, and refused privilege leave
+that may go above 30 days.
+
+To run the tests that need a database, point `TEST_DATABASE_URL` at an empty Postgres on your own
+computer. They delete everything in it.
 
 ## One-time setup
 

@@ -8,10 +8,12 @@ import {
 import { ConfigService } from "@nestjs/config";
 import {
   and,
+  asc,
   count,
   desc,
   eq,
   ne,
+  gt,
   gte,
   inArray,
   lte,
@@ -63,7 +65,7 @@ import {
   getCompOffMinHours,
 } from "./rules/comp-off.rules";
 import { AuthenticatedUser } from "../../common/types/authenticated-user.interface";
-import { SalaryCycleUtil } from "src/common/utils/salary-cycle.util";
+import { SalaryCycleUtil } from "../../common/utils/salary-cycle.util";
 import { checkAdminSelfAction } from '../../common/utils/self-action.utils';
 import { getYYYYMMDD } from "../../common/utils/access-control.util";
 import { cronEnabled, outboundEnabled } from "../../common/utils/runtime-switches.util";
@@ -162,8 +164,14 @@ type LeaveBalanceDelta = Partial<{
 
 interface LeaveBalanceSnapshot {
   id: number;
-  /** The balance of the year before Leave Policy 2027, kept in leave_balance_closings. */
-  closed?: boolean;
+  /** The balance of an earlier leave year, kept in leave_balance_closings. */
+  closed?: {
+    userId: number;
+    /** The most that may move to the next year. Null: unused hours lapse. */
+    carryLimitHours: number | null;
+    carriedHours: number;
+    carriedToLeaveTypeId: number | null;
+  };
   /** Set when the leave is given each time something happens. */
   perEventHours?: number | null;
   balanceHours: number;
@@ -5790,8 +5798,8 @@ export class LeavesService {
   }
 
   /**
-   * The balance a leave counts against. Pass the first day of the leave: days from before Leave
-   * Policy 2027 started count against the balance of that year.
+   * The balance a leave counts against. Pass the first day of the leave: days in an earlier leave
+   * year count against the balance of that year.
    */
   private async fetchLeaveBalanceSnapshot(
     tx: DatabaseService["connection"],
@@ -5799,22 +5807,31 @@ export class LeavesService {
     leaveTypeId: number,
     leaveStart?: Date
   ): Promise<LeaveBalanceSnapshot> {
-    if (leaveStart && this.formatDateKey(leaveStart) < leavePolicyStart()) {
+    if (leaveStart) {
+      // A closing covers the days before it, back to the closing of the year before.
       const [closing] = await tx
         .select()
         .from(leaveBalanceClosingsTable)
         .where(
           and(
             eq(leaveBalanceClosingsTable.userId, userId),
-            eq(leaveBalanceClosingsTable.leaveTypeId, leaveTypeId)
+            eq(leaveBalanceClosingsTable.leaveTypeId, leaveTypeId),
+            gt(leaveBalanceClosingsTable.closedOn, this.formatDateKey(leaveStart))
           )
         )
+        .orderBy(asc(leaveBalanceClosingsTable.closedOn))
         .limit(1);
 
       if (closing) {
         return {
           id: closing.id,
-          closed: true,
+          closed: {
+            userId,
+            carryLimitHours:
+              closing.carryLimitHours === null ? null : Number(closing.carryLimitHours),
+            carriedHours: Number(closing.carriedHours),
+            carriedToLeaveTypeId: closing.carriedToLeaveTypeId,
+          },
           balanceHours: Number(closing.balanceHours),
           pendingHours: Number(closing.pendingHours),
           bookedHours: Number(closing.bookedHours),
@@ -5873,10 +5890,27 @@ export class LeavesService {
     };
 
     if (snapshot.closed) {
+      const { userId, carryLimitHours, carriedHours, carriedToLeaveTypeId } = snapshot.closed;
+      // Hours that come back after the year was closed move on like the rest did, up to the limit.
+      const moved =
+        carryLimitHours !== null && carriedToLeaveTypeId !== null
+          ? Math.max(0, Math.min(deltas.balanceHours ?? 0, carryLimitHours - carriedHours))
+          : 0;
       await tx
         .update(leaveBalanceClosingsTable)
-        .set(values)
+        .set({
+          ...values,
+          balanceHours: this.formatHours(next.balanceHours - moved),
+          carriedHours: this.formatHours(carriedHours + moved),
+        })
         .where(eq(leaveBalanceClosingsTable.id, snapshot.id));
+      if (moved > 0 && carriedToLeaveTypeId !== null) {
+        await this.ensureLeaveBalanceRow(tx, userId, carriedToLeaveTypeId);
+        await this.adjustLeaveBalance(tx, userId, carriedToLeaveTypeId, {
+          balanceHours: moved,
+          allocatedHours: moved,
+        });
+      }
     } else {
       await tx
         .update(leaveBalancesTable)

@@ -17,4 +17,6 @@ export const envValidationSchema = Joi.object({
   OUTBOUND_ENABLED: Joi.boolean().truthy('1', 'yes', 'on').falsy('0', 'no', 'off').default(true),
   // Dev only: starts the 2027 leave rules earlier, to try them. Unset means 1 January 2027.
   LEAVE_POLICY_2027_FROM: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).allow('').optional(),
+  // Unused 2026 casual leave days that move into 2027. Unset means none.
+  LEAVE_CASUAL_CARRY_DAYS: Joi.number().min(0).max(30).allow('').optional(),
 });

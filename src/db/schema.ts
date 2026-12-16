@@ -393,7 +393,7 @@ export const leaveBalances = pgTable("leave_balances", {
   legacyUpdatedAt: timestamp("updatedAt", { withTimezone: true }),
 });
 
-/** Balances on the day Leave Policy 2027 started: the record of the year before it. */
+/** Balances at the end of each leave year: the record of that year, and what moved on from it. */
 export const leaveBalanceClosings = pgTable(
   "leave_balance_closings",
   {
@@ -409,12 +409,18 @@ export const leaveBalanceClosings = pgTable(
     pendingHours: numeric("pending_hours", { precision: 6, scale: 2 }).notNull(),
     bookedHours: numeric("booked_hours", { precision: 6, scale: 2 }).notNull(),
     allocatedHours: numeric("allocated_hours", { precision: 6, scale: 2 }).notNull(),
+    // The most that may move to the next year. Empty: unused hours lapse.
+    carryLimitHours: numeric("carry_limit_hours", { precision: 6, scale: 2 }),
+    carriedHours: numeric("carried_hours", { precision: 6, scale: 2 }).notNull().default("0"),
+    paidOutHours: numeric("paid_out_hours", { precision: 6, scale: 2 }).notNull().default("0"),
+    carriedToLeaveTypeId: integer("carried_to_leave_type_id").references(() => leaveTypes.id),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
-    uniqClosing: uniqueIndex("uq_leave_balance_closing").on(
+    uniqClosing: uniqueIndex("uq_leave_balance_closing_day").on(
       table.userId,
-      table.leaveTypeId
+      table.leaveTypeId,
+      table.closedOn
     ),
   })
 );
