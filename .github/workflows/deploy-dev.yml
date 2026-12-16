@@ -1,7 +1,8 @@
-name: Deploy backend to staging
+name: Deploy backend to Dev
 
-# Every push to main builds that commit on the STUB server and runs it as the staging API.
-# Production is not touched: it is still deployed by hand from the prod_release branches.
+# Every push to main builds that commit on the STUB server and makes it the Dev API
+# (https://navtrack.navgurukul.org). Production is not touched: it is still deployed by hand from
+# the prod_release branches.
 # One-time setup: deploy/README.md. Until it is done, this workflow is skipped.
 on:
   push:
@@ -13,23 +14,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-staging
+  group: deploy-dev
   cancel-in-progress: false
 
 jobs:
   deploy:
     if: vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-latest
-    environment: staging
+    environment: dev
     timeout-minutes: 40
     steps:
-      - name: Sign in to AWS as the staging deploy role
+      - name: Sign in to AWS as the Dev deploy role
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-south-1
 
-      - name: Build and start this commit on the server
+      - name: Build this commit on the server and switch Dev to it
         env:
           INSTANCE_ID: ${{ vars.STUB_SERVER_INSTANCE_ID }}
         run: |
@@ -37,8 +38,8 @@ jobs:
           command_id=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name Stub-DeployBackend \
-            --parameters "{\"Environment\":[\"staging\"],\"Sha\":[\"$GITHUB_SHA\"]}" \
-            --comment "staging ${GITHUB_SHA::7} by $GITHUB_ACTOR" \
+            --parameters "{\"Environment\":[\"dev\"],\"Sha\":[\"$GITHUB_SHA\"]}" \
+            --comment "dev ${GITHUB_SHA::7} by $GITHUB_ACTOR" \
             --query Command.CommandId --output text)
           echo "SSM command $command_id"
           status=Pending
@@ -53,5 +54,5 @@ jobs:
           echo "Result: $status"
           [ "$status" = Success ]
 
-      - name: Check the staging API answers
-        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors "https://${{ vars.STAGING_API_HOST }}/api/v1/health"
+      - name: Check that Dev answers
+        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors https://navtrack.navgurukul.org/api/v1/health
