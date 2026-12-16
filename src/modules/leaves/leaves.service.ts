@@ -88,6 +88,26 @@ interface ListCompOffParams {
   status?: CompOffStatus;
 }
 
+type ApprovalPart = "manager" | "pnc";
+
+/** What decides which approvals a request still needs. */
+interface TwoStepRequest {
+  needsPncApproval: boolean;
+  managerId: number | null;
+  managerApprovedBy: number | null;
+  pncApprovedBy: number | null;
+  startDate: Date | string;
+  endDate: Date | string;
+}
+
+export interface LeaveApprovals {
+  manager: { id: number; name: string | null; at: Date | null } | null;
+  pnc: { id: number; name: string | null; at: Date | null } | null;
+  waitingFor: ApprovalPart[];
+  /** Whether the viewer can still give one of the missing approvals. */
+  canApprove: boolean;
+}
+
 interface CompOffCreditListRow {
   id: number;
   userId: number;
@@ -748,6 +768,7 @@ export class LeavesService {
         name: leaveTypesTable.name,
         paid: leaveTypesTable.paid,
         requiresApproval: leaveTypesTable.requiresApproval,
+        needsPncApproval: leaveTypesTable.needsPncApproval,
         description: leaveTypesTable.description,
         maxPerRequestHours: leaveTypesTable.maxPerRequestHours,
       })
@@ -810,6 +831,8 @@ export class LeavesService {
 
     const decidedByUser = alias(users, "decidedByUser");
     const manager = alias(users, "manager");
+    const managerApprover = alias(users, "managerApprover");
+    const pncApprover = alias(users, "pncApprover");
 
     const baseQuery = db
       .select({
@@ -838,6 +861,7 @@ export class LeavesService {
         managerName: manager.name,
         managerEmail: manager.email,
         decidedByUserName: decidedByUser.name,
+        ...this.approvalColumns(managerApprover, pncApprover),
       })
       .from(leaveRequestsTable)
       .innerJoin(usersTable, eq(usersTable.id, leaveRequestsTable.userId))
@@ -853,6 +877,8 @@ export class LeavesService {
         decidedByUser,
         eq(leaveRequestsTable.decidedByUserId, decidedByUser.id),
       )
+      .leftJoin(managerApprover, eq(leaveRequestsTable.managerApprovedBy, managerApprover.id))
+      .leftJoin(pncApprover, eq(leaveRequestsTable.pncApprovedBy, pncApprover.id))
       .leftJoin(
         bereavementLeaveRequestTable,
         eq(
@@ -897,6 +923,7 @@ export class LeavesService {
       updatedAt: row.updatedAt,
       decidedByUserId: row.decidedByUserId ?? null,
       decidedByUserName: row.decidedByUserName ?? null,
+      approvals: this.toLeaveApprovals(row, params.actor),
     }));
   }
 
@@ -907,6 +934,8 @@ export class LeavesService {
   ) {
     const db = this.database.connection;
     const { from, to } = params;
+    const managerApprover = alias(users, "managerApprover");
+    const pncApprover = alias(users, "pncApprover");
 
     const fromDate = from ? this.normalizeDateUTC(new Date(from)) : undefined;
     const toDate = to
@@ -945,12 +974,17 @@ export class LeavesService {
           code: leaveTypesTable.code,
           name: leaveTypesTable.name,
         },
+        managerId: usersTable.managerId,
+        ...this.approvalColumns(managerApprover, pncApprover),
       })
       .from(leaveRequestsTable)
+      .innerJoin(usersTable, eq(usersTable.id, leaveRequestsTable.userId))
       .innerJoin(
         leaveTypesTable,
         eq(leaveRequestsTable.leaveTypeId, leaveTypesTable.id),
       )
+      .leftJoin(managerApprover, eq(leaveRequestsTable.managerApprovedBy, managerApprover.id))
+      .leftJoin(pncApprover, eq(leaveRequestsTable.pncApprovedBy, pncApprover.id))
       .leftJoin(
         bereavementLeaveRequestTable,
         eq(
@@ -977,7 +1011,122 @@ export class LeavesService {
       requestedAt: row.requestedAt,
       updatedAt: row.updatedAt,
       leaveType: row.leaveType,
+      approvals: this.toLeaveApprovals(row),
     }));
+  }
+
+  private approvalColumns(
+    managerApprover: ReturnType<typeof alias<typeof users, "managerApprover">>,
+    pncApprover: ReturnType<typeof alias<typeof users, "pncApprover">>
+  ) {
+    return {
+      needsPncApproval: leaveTypesTable.needsPncApproval,
+      managerApprovedBy: leaveRequestsTable.managerApprovedBy,
+      managerApprovedAt: leaveRequestsTable.managerApprovedAt,
+      managerApproverName: managerApprover.name,
+      pncApprovedBy: leaveRequestsTable.pncApprovedBy,
+      pncApprovedAt: leaveRequestsTable.pncApprovedAt,
+      pncApproverName: pncApprover.name,
+    };
+  }
+
+  /** Null for ordinary leave, which one person approves. */
+  private toLeaveApprovals(
+    row: TwoStepRequest & {
+      state: string;
+      managerApprovedAt: Date | null;
+      managerApproverName: string | null;
+      pncApprovedAt: Date | null;
+      pncApproverName: string | null;
+    },
+    viewer?: AuthenticatedUser
+  ): LeaveApprovals | null {
+    if (!row.needsPncApproval) {
+      return null;
+    }
+    const waitingFor = row.state === "pending" ? this.missingApprovals(row) : [];
+    const canGive = viewer
+      ? this.approvalPartsOf(viewer.id, this.isAdminOrSuperAdmin(viewer), row.managerId)
+      : [];
+    return {
+      manager:
+        row.managerApprovedBy === null
+          ? null
+          : { id: row.managerApprovedBy, name: row.managerApproverName, at: row.managerApprovedAt },
+      pnc:
+        row.pncApprovedBy === null
+          ? null
+          : { id: row.pncApprovedBy, name: row.pncApproverName, at: row.pncApprovedAt },
+      waitingFor,
+      canApprove: waitingFor.some((part) => canGive.includes(part)),
+    };
+  }
+
+  /**
+   * The approvals a request still needs. Without a manager PnC decides alone, and so it does for
+   * leave from a past salary cycle, which managers can't approve any more.
+   */
+  private missingApprovals(request: TwoStepRequest): ApprovalPart[] {
+    const missing: ApprovalPart[] = [];
+    if (
+      request.managerApprovedBy === null &&
+      request.managerId !== null &&
+      !this.startsBeforeCurrentCycle(request)
+    ) {
+      missing.push("manager");
+    }
+    if (request.pncApprovedBy === null) {
+      missing.push("pnc");
+    }
+    return missing;
+  }
+
+  /** An admin speaks for PnC, and also as the manager of the people who report to them. */
+  private approvalPartsOf(
+    approverId: number,
+    isAdmin: boolean,
+    managerId: number | null
+  ): ApprovalPart[] {
+    if (!isAdmin) return ["manager"];
+    return Number(managerId) === Number(approverId) ? ["pnc", "manager"] : ["pnc"];
+  }
+
+  private startsBeforeCurrentCycle(request: { startDate: Date | string; endDate: Date | string }) {
+    const cycleStart = this.normalizeDateUTC(SalaryCycleUtil.getCurrentSalaryCycle(new Date()).start);
+    return (
+      this.normalizeDateUTC(new Date(request.startDate)) < cycleStart ||
+      this.normalizeDateUTC(new Date(request.endDate)) < cycleStart
+    );
+  }
+
+  /**
+   * Saves one person's yes to a leave that needs two, and returns what is still missing. The
+   * caller holds a lock on the request, so two people approving at once can't miss each other.
+   */
+  private async recordApproval(
+    tx: DatabaseService["connection"],
+    request: TwoStepRequest & { id: number },
+    approverId: number,
+    isAdmin: boolean,
+    now: Date
+  ): Promise<{ added: boolean; missing: ApprovalPart[] }> {
+    const needed = this.missingApprovals(request);
+    const given = this.approvalPartsOf(approverId, isAdmin, request.managerId).filter((part) =>
+      needed.includes(part)
+    );
+    if (given.length > 0) {
+      await tx
+        .update(leaveRequestsTable)
+        .set({
+          ...(given.includes("manager")
+            ? { managerApprovedBy: approverId, managerApprovedAt: now }
+            : {}),
+          ...(given.includes("pnc") ? { pncApprovedBy: approverId, pncApprovedAt: now } : {}),
+          updatedAt: now,
+        })
+        .where(eq(leaveRequestsTable.id, request.id));
+    }
+    return { added: given.length > 0, missing: needed.filter((part) => !given.includes(part)) };
   }
 
   private isBereavementLeaveType(leaveType: {
@@ -1347,8 +1496,7 @@ export class LeavesService {
         (leaveType.name?.toLowerCase().includes("without pay") ?? false);
 
       const shouldAutoApprove =
-        isLWP ||
-        (isPaidLeave && !requiresApproval);
+        !leaveType.needsPncApproval && (isLWP || (isPaidLeave && !requiresApproval));
 
       // Check if this is an LWP (Leave Without Pay) leave type
 
@@ -1502,6 +1650,7 @@ export class LeavesService {
       .select({
         name: leaveTypesTable.name,
         code: leaveTypesTable.code,
+        needsPncApproval: leaveTypesTable.needsPncApproval,
       })
       .from(leaveTypesTable)
       .where(eq(leaveTypesTable.id, payload.leaveTypeId))
@@ -1568,7 +1717,9 @@ export class LeavesService {
       }
     }
 
-    if (leaveTypeInfo && this.isSpecialLeaveNotificationType(leaveTypeInfo)) {
+    // PnC has to act on these, so they hear about it. The email with the document already goes to them.
+    const pncMustApprove = leaveTypeInfo?.needsPncApproval === true && emailDeliveryResult === null;
+    if (leaveTypeInfo && (this.isSpecialLeaveNotificationType(leaveTypeInfo) || pncMustApprove)) {
       specialLeaveEmailResult = await this.sendSpecialLeaveNotificationEmail({
         toEmail: this.configService.get<string>("HR_EMAIL") as string,
         managerEmail: managerInfo?.email ?? null,
@@ -2008,6 +2159,11 @@ export class LeavesService {
             payload.reason !== undefined
               ? payload.reason
               : existingRequest.reason ?? null,
+          // They said yes to the leave as it was.
+          managerApprovedBy: null,
+          managerApprovedAt: null,
+          pncApprovedBy: null,
+          pncApprovedAt: null,
           updatedAt: new Date(),
         })
         .where(eq(leaveRequestsTable.id, requestId))
@@ -4119,6 +4275,9 @@ export class LeavesService {
           leaveTypePaid: leaveTypesTable.paid,
           leaveTypeCode: leaveTypesTable.code,
           leaveTypeName: leaveTypesTable.name,
+          needsPncApproval: leaveTypesTable.needsPncApproval,
+          managerApprovedBy: leaveRequestsTable.managerApprovedBy,
+          pncApprovedBy: leaveRequestsTable.pncApprovedBy,
         })
         .from(leaveRequestsTable)
         .innerJoin(
@@ -4130,7 +4289,8 @@ export class LeavesService {
           eq(leaveTypesTable.id, leaveRequestsTable.leaveTypeId)
         )
         .where(eq(leaveRequestsTable.id, requestId))
-        .limit(1);
+        .limit(1)
+        .for("update", { of: leaveRequestsTable });
 
       if (!request) {
         throw new NotFoundException("Leave request not found");
@@ -4180,19 +4340,17 @@ export class LeavesService {
           );
         }
         // Certain sensitive leave types must be reviewed only by admin/super_admin
-        if (this.isPrivilegedLeaveType(request.leaveTypeCode, request.leaveTypeName)) {
+        if (
+          !request.needsPncApproval &&
+          this.isPrivilegedLeaveType(request.leaveTypeCode, request.leaveTypeName)
+        ) {
           throw new ForbiddenException(
             "You are not authorized to approve/reject this leave. Please ask Admin to approve this leave on your behalf."
           );
         }
 
         // Managers cannot approve/reject leave requests from past salary cycles
-        const currentCycle = SalaryCycleUtil.getCurrentSalaryCycle(new Date());
-        const cycleStart = this.normalizeDateUTC(currentCycle.start);
-        const normalizedStartDate = this.normalizeDateUTC(new Date(request.startDate));
-        const normalizedEndDate = this.normalizeDateUTC(new Date(request.endDate));
-        
-        if (normalizedStartDate < cycleStart || normalizedEndDate < cycleStart) {
+        if (this.startsBeforeCurrentCycle(request)) {
           throw new ForbiddenException(
             "Managers cannot approve or reject leave requests from past salary cycles."
           );
@@ -4221,6 +4379,41 @@ export class LeavesService {
 
       const newState = action === "approve" ? "approved" : "rejected";
       const now = new Date();
+
+      if (action === "approve" && request.needsPncApproval) {
+        const { added, missing } = await this.recordApproval(
+          tx,
+          request,
+          approver.id,
+          isAdmin || isSuperAdmin,
+          now
+        );
+        if (missing.length > 0) {
+          if (!added) {
+            throw new BadRequestException(
+              `This leave is already approved by ${missing[0] === "pnc" ? "the manager and waits for PnC" : "PnC and waits for the manager"}`
+            );
+          }
+          if (actorRole) {
+            await this.auditService.createLog({
+              tx,
+              orgId: request.orgId,
+              actorUserId: approver.id,
+              actorRole,
+              action: 'leave_modified',
+              subjectType: 'leave_modified',
+              targetUserId: request.userId,
+              prev: { state: previousState },
+              next: { state: previousState, waitingFor: missing, comment: payload.comment ?? null },
+            });
+          }
+          const [waiting] = await tx
+            .select()
+            .from(leaveRequestsTable)
+            .where(eq(leaveRequestsTable.id, requestId));
+          return { ...waiting, waitingFor: missing };
+        }
+      }
 
       const [updated] = await tx
         .update(leaveRequestsTable)
@@ -4440,6 +4633,9 @@ export class LeavesService {
           leaveTypePaid: leaveTypesTable.paid,
           leaveTypeCode: leaveTypesTable.code,
           leaveTypeName: leaveTypesTable.name,
+          needsPncApproval: leaveTypesTable.needsPncApproval,
+          managerApprovedBy: leaveRequestsTable.managerApprovedBy,
+          pncApprovedBy: leaveRequestsTable.pncApprovedBy,
         })
         .from(leaveRequestsTable)
         .innerJoin(
@@ -4450,16 +4646,15 @@ export class LeavesService {
           leaveTypesTable,
           eq(leaveTypesTable.id, leaveRequestsTable.leaveTypeId)
         )
-        .where(whereClause);
+        .where(whereClause)
+        .orderBy(leaveRequestsTable.id)
+        .for("update", { of: leaveRequestsTable });
 
       if (candidates.length === 0) {
         throw new NotFoundException(
           "No leave requests matched the selection criteria."
         );
       }
-
-      const currentCycle = SalaryCycleUtil.getCurrentSalaryCycle(new Date());
-      const cycleStart = this.normalizeDateUTC(currentCycle.start);
 
       const managedCandidates = candidates.filter((candidate) => {
         checkAdminSelfAction(approver, candidate.userId.toString());
@@ -4476,15 +4671,15 @@ export class LeavesService {
         // Manager can only approve requests from their direct reports
         if (isManager && candidate.managerId === approver.id) {
           // But some leave types are privileged and cannot be handled by managers
-          if (this.isPrivilegedLeaveType(candidate.leaveTypeCode, candidate.leaveTypeName)) {
+          if (
+            !candidate.needsPncApproval &&
+            this.isPrivilegedLeaveType(candidate.leaveTypeCode, candidate.leaveTypeName)
+          ) {
             return false;
           }
 
           // Managers cannot approve/reject leave requests from past salary cycles
-          const normalizedStartDate = this.normalizeDateUTC(new Date(candidate.startDate));
-          const normalizedEndDate = this.normalizeDateUTC(new Date(candidate.endDate));
-          
-          if (normalizedStartDate < cycleStart || normalizedEndDate < cycleStart) {
+          if (this.startsBeforeCurrentCycle(candidate)) {
             throw new ForbiddenException(
               "Managers cannot approve or reject leave requests from past salary cycles."
             );
@@ -4503,22 +4698,42 @@ export class LeavesService {
         );
       }
 
-      const eligible = managedCandidates.filter((request) =>
+      const inRightState = managedCandidates.filter((request) =>
         action === "approve"
           ? request.state === "pending"
           : request.state === "pending" || request.state === "approved"
       );
 
-      if (eligible.length === 0) {
+      if (inRightState.length === 0) {
         throw new BadRequestException(
           `No leave requests are eligible to be ${action}d in their current state.`
         );
       }
 
       const newState = action === "approve" ? "approved" : "rejected";
+      const now = new Date();
+
+      // Leave that needs two approvals only goes on when this was the last one.
+      const eligible: typeof inRightState = [];
+      const waiting: Array<{ id: number; waitingFor: ApprovalPart[] }> = [];
+      for (const request of inRightState) {
+        if (action === "approve" && request.needsPncApproval) {
+          const { missing } = await this.recordApproval(
+            tx,
+            request,
+            approver.id,
+            isAdmin || isSuperAdmin,
+            now
+          );
+          if (missing.length > 0) {
+            waiting.push({ id: request.id, waitingFor: missing });
+            continue;
+          }
+        }
+        eligible.push(request);
+      }
       const eligibleIds = eligible.map((request) => request.id);
       const eligibleIdSet = new Set(eligibleIds);
-      const now = new Date();
 
       await tx
         .update(leaveRequestsTable)
@@ -4655,7 +4870,10 @@ export class LeavesService {
       }
 
       const skipped = managedCandidates
-        .filter((request) => !eligibleIdSet.has(request.id))
+        .filter(
+          (request) =>
+            !eligibleIdSet.has(request.id) && !waiting.some((item) => item.id === request.id)
+        )
         .map((request) => ({
           id: request.id,
           state: request.state,
@@ -4670,6 +4888,7 @@ export class LeavesService {
         updatedRequestIds: eligibleIds,
         evaluatedRequestIds: evaluatedIds,
         skipped,
+        waiting,
         eligible,
       };
     });

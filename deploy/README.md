@@ -52,6 +52,10 @@ it at `GET /api/v1/leave-allocation/policy/preview?on=2028-01-01`. The result is
 Done by hand: paying someone for privilege leave they asked to cash out, and refused privilege leave
 that may go above 30 days.
 
+**Leave that needs both PnC and the manager:** wedding and election leave to begin with. Switch it on
+or off for a leave type with
+`UPDATE leave_types SET needs_pnc_approval = true WHERE name = 'Exam Leave';`.
+
 To run the tests that need a database, point `TEST_DATABASE_URL` at an empty Postgres on your own
 computer. They delete everything in it.
 

@@ -335,6 +335,8 @@ export const leaveTypes = pgTable("leave_types", {
   name: text("name").notNull(),
   paid: boolean("paid").notNull().default(true),
   requiresApproval: boolean("requires_approval").notNull().default(true),
+  // Needs a yes from PnC (an admin) and one from the manager, see LeavesService.recordApproval.
+  needsPncApproval: boolean("needs_pnc_approval").notNull().default(false),
   description: text("description"),
   maxPerRequestHours: numeric("max_per_request_hours", {
     precision: 6,
@@ -456,6 +458,11 @@ export const leaveRequests = pgTable("leave_requests", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   requestedAt: timestamp("requested_at", { withTimezone: true }).defaultNow(),
   decidedByUserId: integer("decided_by_user_id").references(() => users.id),
+  // Only for leave types with needsPncApproval. The request is approved once both are there.
+  managerApprovedBy: integer("manager_approved_by").references(() => users.id),
+  managerApprovedAt: timestamp("manager_approved_at", { withTimezone: true }),
+  pncApprovedBy: integer("pnc_approved_by").references(() => users.id),
+  pncApprovedAt: timestamp("pnc_approved_at", { withTimezone: true }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
 });
 
