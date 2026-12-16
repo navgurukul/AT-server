@@ -2927,6 +2927,7 @@ export class LeavesService {
           id: usersTable.id,
           orgId: usersTable.orgId,
           managerId: usersTable.managerId,
+          name: usersTable.name,
           email: usersTable.email,
         })
         .from(usersTable)
@@ -2944,6 +2945,7 @@ export class LeavesService {
         return {
           user: {
             id: targetUser.id,
+            name: targetUser.name,
             email: targetUser.email,
             managerId:
               targetUser.managerId !== null && targetUser.managerId !== undefined
@@ -2985,6 +2987,7 @@ export class LeavesService {
       return {
         user: {
           id: targetUser.id,
+          name: targetUser.name,
           email: targetUser.email,
           managerId:
             targetUser.managerId !== null && targetUser.managerId !== undefined
@@ -3007,6 +3010,7 @@ export class LeavesService {
     const users = await db
       .select({
         id: usersTable.id,
+        name: usersTable.name,
         email: usersTable.email,
         managerId: usersTable.managerId,
       })
@@ -3061,6 +3065,7 @@ export class LeavesService {
       visibleUsers.map(async (user) => ({
         user: {
           id: user.id,
+          name: user.name,
           email: user.email,
           managerId:
             user.managerId !== null && user.managerId !== undefined
