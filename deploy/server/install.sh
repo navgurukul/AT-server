@@ -12,7 +12,7 @@ ENV_FILE="$BASE/dev.env"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [ "$(id -u)" = 0 ] || { echo "Run this as root (sudo)." >&2; exit 1; }
-for cmd in docker git curl flock; do
+for cmd in docker git curl flock python3; do
   command -v "$cmd" >/dev/null || { echo "$cmd is not installed." >&2; exit 1; }
 done
 
@@ -49,11 +49,19 @@ echo "$PORT" > "$BASE/dev.port"
 if [ -f "$ENV_FILE" ]; then
   echo "$ENV_FILE already exists; left as it is."
 else
-  settings=$(env_of "$DEV" | sed '/^$/d')
-  if grep -qvE '^[A-Za-z_][A-Za-z0-9_]*=' <<<"$settings"; then
-    echo "A setting of '$DEV' spans several lines, which Docker cannot read from a file. Nothing was changed." >&2
-    exit 1
-  fi
+  # Docker reads one setting per line from a file. The Google key is the only one that can span
+  # several lines, and the app reads "\n" in it as a line break, so it is saved on one line.
+  settings=$(docker inspect --format '{{json .Config.Env}}' "$DEV" | python3 -c '
+import json, sys
+for entry in json.load(sys.stdin) or []:
+    name, _, value = entry.partition("=")
+    if name == "GOOGLE_SA_PRIVATE_KEY":
+        value = value.replace("\r", "").replace("\n", "\\n")
+    if "\n" in value or "\r" in value:
+        print("Left out %s: it spans several lines and the app does not use it that way." % name, file=sys.stderr)
+        continue
+    print("%s=%s" % (name, value))
+')
   (
     umask 077
     {
