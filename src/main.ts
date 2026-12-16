@@ -1,8 +1,9 @@
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { INestApplication, Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 
 import { AppModule } from './app.module';
+import { cronEnabled, outboundEnabled } from './common/utils/runtime-switches.util';
 
 declare const module: any;
 
@@ -53,6 +54,13 @@ async function bootstrap() {
 
   const app = await NestFactory.create(AppModule);
   globalState.__nestApp__ = app;
+
+  if (!cronEnabled()) {
+    Logger.warn('CRON_ENABLED=false: scheduled jobs will not run.', 'Bootstrap');
+  }
+  if (!outboundEnabled()) {
+    Logger.warn('OUTBOUND_ENABLED=false: no Slack, Discord, email or Google Sheets writes.', 'Bootstrap');
+  }
 
   // --- FIX 1: Enable CORS for your frontend ---
   app.enableCors({
@@ -109,6 +117,7 @@ async function bootstrap() {
 
 if (require.main === module) {
   bootstrap().catch((error) => {
+    Logger.error(`Startup failed: ${error instanceof Error ? error.stack : error}`, 'Bootstrap');
     process.exit(1);
   });
 }

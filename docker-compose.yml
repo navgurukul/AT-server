@@ -8,7 +8,9 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://devmain:ms3Qa38uZ7Ae5M6NNnMZ@db-pg.cosodeda78lq.ap-south-1.rds.amazonaws.com:5432/dev?options=-c search_path%3Dpublic}
+      # Taken from the shell or .env. No built-in fallback: if it is missing, compose stops
+      # before touching the running container.
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL must be set in .env or the shell}"
       PORT: 3000
       NODE_ENV: production
     ports:
