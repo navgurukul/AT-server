@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { google } from 'googleapis';
+// Only the Sheets part: importing all of 'googleapis' makes the build need about 2 GB of memory.
+import { auth, sheets } from 'googleapis/build/src/apis/sheets';
 
 import { outboundEnabled } from '../../common/utils/runtime-switches.util';
 
@@ -50,13 +51,13 @@ export class GoogleSheetService implements OnModuleInit {
 
     try {
       const serviceAccountKey = serviceAccountKeyRaw.replace(/\\n/g, '\n');
-      const jwtClient = new google.auth.JWT({
+      const jwtClient = new auth.JWT({
         email: serviceAccountEmail,
         key: serviceAccountKey,
         scopes: ['https://www.googleapis.com/auth/spreadsheets'],
       });
 
-      this.sheetsClient = google.sheets({ version: 'v4', auth: jwtClient as any });
+      this.sheetsClient = sheets({ version: 'v4', auth: jwtClient as any });
       this.logger.log(
         `Google Sheets initialized: sheet=${this.tabName}, spreadsheet=${this.spreadsheetId}`,
       );
