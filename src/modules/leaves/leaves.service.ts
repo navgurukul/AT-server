@@ -56,6 +56,7 @@ import { AuthenticatedUser } from "../../common/types/authenticated-user.interfa
 import { SalaryCycleUtil } from "src/common/utils/salary-cycle.util";
 import { checkAdminSelfAction } from '../../common/utils/self-action.utils';
 import { getYYYYMMDD } from "../../common/utils/access-control.util";
+import { cronEnabled, outboundEnabled } from "../../common/utils/runtime-switches.util";
 import { Cron } from "@nestjs/schedule";
 import nodemailer from "nodemailer";
 
@@ -5896,6 +5897,7 @@ export class LeavesService {
     timeZone: 'Asia/Kolkata',
   })
   async autoRejectExitedUserLeavesCron() {
+    if (!cronEnabled()) return;
     this.logger.log('Running automated leave cleanup for exited employees...');
     const result = await this.autoRejectExitedUserLeaves();
     this.logger.log(
@@ -6236,6 +6238,11 @@ export class LeavesService {
       };
     }
 
+    if (!outboundEnabled()) {
+      this.logger.log("OUTBOUND_ENABLED=false: leave document email not sent.");
+      return { sent: false, reason: "Outbound messages are switched off in this environment" };
+    }
+
     const transporter = nodemailer.createTransport({
       host: smtpHost,
       port: smtpPort,
@@ -6324,6 +6331,11 @@ export class LeavesService {
         sent: false,
         reason: "SMTP configuration is incomplete",
       };
+    }
+
+    if (!outboundEnabled()) {
+      this.logger.log("OUTBOUND_ENABLED=false: special leave email not sent.");
+      return { sent: false, reason: "Outbound messages are switched off in this environment" };
     }
 
     const transporter = nodemailer.createTransport({

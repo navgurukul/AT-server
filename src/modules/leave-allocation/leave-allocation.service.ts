@@ -10,6 +10,7 @@ import {
   leaveAllocationLogsTable,
 } from '../../db/schema';
 import { getYYYYMMDD } from '../../common/utils/access-control.util';
+import { cronEnabled } from '../../common/utils/runtime-switches.util';
 
 @Injectable()
 export class LeaveAllocationService {
@@ -430,6 +431,7 @@ export class LeaveAllocationService {
     timeZone: 'Asia/Kolkata',
   })
   async runDay91AllocationCron() {
+    if (!cronEnabled()) return;
     this.logger.log('Starting daily DAY_91 leave allocation cron job...');
     try {
       const db = this.databaseService.connection;

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Deploy one commit of the STUB backend (navgurukul/AT-server) on this server by running /opt/stub/deploy.sh. It accepts only a known environment and a full commit SHA, so the GitHub deploy role cannot run anything else.",
+  "parameters": {
+    "Environment": {
+      "type": "String",
+      "description": "Environment to deploy",
+      "allowedValues": ["staging"]
+    },
+    "Sha": {
+      "type": "String",
+      "description": "Full 40-character commit SHA",
+      "allowedPattern": "^[0-9a-f]{40}$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "deploy",
+      "inputs": {
+        "timeoutSeconds": "1800",
+        "runCommand": ["/opt/stub/deploy.sh {{ Environment }} {{ Sha }}"]
+      }
+    }
+  ]
+}
