@@ -330,6 +330,8 @@ test('a leave can be taken back until 7 AM the day after asking', { skip }, asyn
     (await dayOf(THURSDAY)).leaves?.entries[0].deletableUntil,
     ist(THURSDAY, '07:00'),
   );
+  const [listed] = await leaves.listUserLeaveHistory(employee.id, orgId);
+  assert.deepEqual(listed.deletableUntil, ist(THURSDAY, '07:00'));
 
   goTo(ist(WEDNESDAY, '20:00'));
   await leaves.userDeleteLeaveRequest(employee, first);

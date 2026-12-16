@@ -969,6 +969,7 @@ export class LeavesService {
         reason: leaveRequestsTable.reason,
         state: leaveRequestsTable.state,
         requestedAt: leaveRequestsTable.requestedAt,
+        createdAt: leaveRequestsTable.createdAt,
         updatedAt: leaveRequestsTable.updatedAt,
         bereavementRelationship:
           bereavementLeaveRequestTable.relationship,
@@ -1017,6 +1018,12 @@ export class LeavesService {
       updatedAt: row.updatedAt,
       leaveType: row.leaveType,
       approvals: this.toLeaveApprovals(row),
+      deletableUntil: this.ownDeleteDeadline({
+        state: row.state,
+        createdAt: row.createdAt,
+        leaveTypeCode: row.leaveType.code,
+        leaveTypeName: row.leaveType.name,
+      }),
     }));
   }
 
