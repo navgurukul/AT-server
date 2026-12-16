@@ -59,6 +59,8 @@ import { UpdateAllocatedLeaveDto } from "./dto/update-allocated-leave.dto";
 import {
   leavePolicyStart,
   staffKindOf,
+  LeaveKind,
+  leaveKindOf,
 } from "../../common/leave-policy/leave-policy-2027";
 import {
   getCompOffDuration,
@@ -66,6 +68,7 @@ import {
   getCompOffMinHours,
 } from "./rules/comp-off.rules";
 import { AuthenticatedUser } from "../../common/types/authenticated-user.interface";
+import { nextMorningCutoff } from "../../common/utils/edit-window.util";
 import { SalaryCycleUtil } from "../../common/utils/salary-cycle.util";
 import { checkAdminSelfAction } from '../../common/utils/self-action.utils';
 import { getYYYYMMDD } from "../../common/utils/access-control.util";
@@ -151,6 +154,8 @@ const HOURS_PER_WORKING_DAY = 8;
 const HALF_DAY_HOURS = HOURS_PER_WORKING_DAY / 2;
 const HOURS_NEGATIVE_TOLERANCE = 1e-6;
 const COMP_OFF_LEAVE_CODE = "COMP_OFF";
+/** Besides comp-off leave, what people can take back themselves, see ownDeleteDeadline. */
+const OWN_DELETE_KINDS: LeaveKind[] = ["casual", "wellness", "privilege", "intern"];
 const LWP_LEAVE_CODE = "LWP";
 const TIMESHEET_HALF_DAY_MIN_HOURS = 3;
 const TIMESHEET_FULL_DAY_MIN_HOURS = 6;
@@ -2261,6 +2266,34 @@ export class LeavesService {
     });
   }
 
+  private isCompOffLeaveType(leave: { leaveTypeCode: string | null; leaveTypeName: string | null }) {
+    return (
+      leave.leaveTypeCode === COMP_OFF_LEAVE_CODE ||
+      (leave.leaveTypeName?.toLowerCase().includes("comp off") ?? false)
+    );
+  }
+
+  private canDeleteOwn(leave: { leaveTypeCode: string | null; leaveTypeName: string | null }) {
+    const kind = leaveKindOf({ code: leave.leaveTypeCode, name: leave.leaveTypeName });
+    return (kind !== null && OWN_DELETE_KINDS.includes(kind)) || this.isCompOffLeaveType(leave);
+  }
+
+  /**
+   * Until when people can take back their own leave request: 7 AM IST on the day after they made
+   * it. Null when they can't, because it is answered already or of another type.
+   */
+  ownDeleteDeadline(leave: {
+    state: string;
+    createdAt: Date | null;
+    leaveTypeCode: string | null;
+    leaveTypeName: string | null;
+  }): Date | null {
+    if (leave.state !== "pending" || !leave.createdAt || !this.canDeleteOwn(leave)) {
+      return null;
+    }
+    return nextMorningCutoff(new Date(leave.createdAt));
+  }
+
   async userDeleteLeaveRequest(
     actor: AuthenticatedUser,
     requestId: number
@@ -2292,7 +2325,8 @@ export class LeavesService {
           eq(leaveTypesTable.id, leaveRequestsTable.leaveTypeId)
         )
         .where(eq(leaveRequestsTable.id, requestId))
-        .limit(1);
+        .limit(1)
+        .for("update", { of: leaveRequestsTable });
 
       if (!existingRequest) {
         throw new NotFoundException("Leave request not found");
@@ -2302,17 +2336,9 @@ export class LeavesService {
         throw new ForbiddenException("You can only delete your own leave requests");
       }
 
-      // Privilege and intern leave take the place of casual leave from 2027.
-      const canBeDeleted =
-        existingRequest.leaveTypeCode === "casual" ||
-        existingRequest.leaveTypeCode === "casual_leave" ||
-        existingRequest.leaveTypeCode === "PL" ||
-        existingRequest.leaveTypeCode === "INTERN" ||
-        (existingRequest.leaveTypeName?.toLowerCase().includes("casual") ?? false);
-
-      if (!canBeDeleted) {
+      if (!this.canDeleteOwn(existingRequest)) {
         throw new BadRequestException(
-          "Only casual, privilege and intern leave requests can be deleted"
+          "Only casual, wellness, privilege, intern and comp-off leave requests can be deleted"
         );
       }
 
@@ -2322,24 +2348,13 @@ export class LeavesService {
         );
       }
 
-      // 7 AM IST deadline logic based on createdAt
-      const createdAt = existingRequest.createdAt ? new Date(existingRequest.createdAt) : new Date();
-      const today = this.normalizeDateUTC(now);
-      const normalizedCreatedAt = this.normalizeDateUTC(createdAt);
-
-      // Check if createdAt is older than yesterday
-      const daysDifference = (today.getTime() - normalizedCreatedAt.getTime()) / (24 * 60 * 60 * 1000);
-      
-      if (daysDifference > 1) {
-         throw new BadRequestException("You can only delete leave requests until 7 AM next day");
+      const deadline = this.ownDeleteDeadline(existingRequest);
+      if (!deadline || now >= deadline) {
+        throw new BadRequestException("You can only delete leave requests until 7 AM next day");
       }
 
-      if (daysDifference === 1) {
-        // If it was created yesterday, it is editable only before 7:00 AM IST today
-        const nowInIST = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-        if (nowInIST.getHours() >= 7) {
-          throw new BadRequestException("You can only delete leave requests until 7 AM next day");
-        }
+      if (this.isCompOffLeaveType(existingRequest)) {
+        await this.clearCompOffCreditLinks(tx, requestId);
       }
 
       const pendingHours = Number(existingRequest.hours ?? 0);

@@ -16,6 +16,7 @@ import {
   SQL,
 } from "drizzle-orm";
 
+import { nextMorningCutoff } from '../../common/utils/edit-window.util';
 import { SalaryCycleUtil } from '../../common/utils/salary-cycle.util';
 import { AuthenticatedUser } from '../../common/types/authenticated-user.interface';
 import { DatabaseService } from '../../database/database.service';
@@ -79,6 +80,8 @@ const MAX_HOURS_PER_DAY = 12;
 const HALF_DAY_MAX_HOURS = 5.5;
 const HOURS_PER_WORKING_DAY = 8;
 const HALF_DAY_HOURS = HOURS_PER_WORKING_DAY / 2;
+/** Timesheets in these states can't be changed by the person they belong to. */
+const CLOSED_STATES = ['submitted', 'approved', 'locked'];
 
 function normalizeDate(date: Date) {
   return new Date(
@@ -121,48 +124,17 @@ export class TimesheetsService {
   ) { }
 
   /**
-   * Check if a timesheet for the given workDate can be edited by a regular user.
-   * Rules:
-   * - Today's timesheet is always editable.
-   * - Yesterday's timesheet is editable until 07:00 AM IST of today.
-   * - Older dates or yesterday past 07:00 AM IST cannot be edited by regular users.
+   * Until when people can change their own timesheet for a day: 7 AM IST on the day after the
+   * day itself or, if it was filled in later, after the day it was filled in.
    */
+  private editableUntil(workDate: Date, createdAt: Date | null): Date {
+    const afterWorkDate = nextMorningCutoff(workDate);
+    const afterFillingIn = createdAt ? nextMorningCutoff(createdAt) : afterWorkDate;
+    return afterFillingIn > afterWorkDate ? afterFillingIn : afterWorkDate;
+  }
+
   isTimesheetEditable(workDate: Date, createdAt: Date | null = null, now: Date = new Date()): boolean {
-    const today = getTodayInIST(now);
-    const hourInIST = getHourInIST(now);
-
-    // If a createdAt date is provided, the edit window is also based on when it was created.
-    // If it was created within the current logical day (or the previous logical day before its 7AM cutoff), it's editable.
-    if (createdAt) {
-      const normalizedCreatedAt = getTodayInIST(createdAt);
-      if (normalizedCreatedAt.getTime() === today.getTime()) {
-        return true;
-      }
-      const isCreatedYesterday = today.getTime() - normalizedCreatedAt.getTime() === 24 * 60 * 60 * 1000;
-      if (isCreatedYesterday && hourInIST < 7) {
-        return true;
-      }
-    }
-
-    const normalizedWorkDate = normalizeDate(workDate);
-
-    // Future dates cannot be edited
-    if (normalizedWorkDate > today) {
-      return false;
-    }
-
-    // Today's timesheet is always editable
-    if (normalizedWorkDate.getTime() === today.getTime()) {
-      return true;
-    }
-
-    // Yesterday's timesheet is editable only before 7:00 AM IST
-    const isYesterday = today.getTime() - normalizedWorkDate.getTime() === 24 * 60 * 60 * 1000;
-    if (isYesterday) {
-      return hourInIST < 7;
-    }
-
-    return false;
+    return now < this.editableUntil(workDate, createdAt);
   }
 
   private async enforceLeaveBasedDailyHoursLimit(
@@ -353,6 +325,7 @@ export class TimesheetsService {
     options?: {
       skipBackfillDeduction?: boolean;
       enforceCurrentSalaryCycle?: boolean;
+      filledInByAdmin?: boolean;
       now?: Date;
     }
   ) {
@@ -616,7 +589,7 @@ export class TimesheetsService {
 
     if (
       existing &&
-      ["submitted", "approved", "locked"].includes(existing.state)
+      CLOSED_STATES.includes(existing.state)
     ) {
       throw new BadRequestException(
         `Cannot modify timesheet when it is ${existing.state}`
@@ -903,8 +876,32 @@ export class TimesheetsService {
         .orderBy(asc(timesheetEntriesTable.id));
 
       // If this is a new backfill entry, increment usage counters for the salary cycle.
-      if (shouldApplyBackfillRules && isBackfill && isNewTimesheet && !skipBackfillDeduction) {
+      const usesLifeline =
+        shouldApplyBackfillRules && isBackfill && isNewTimesheet && !skipBackfillDeduction;
+      if (usesLifeline) {
         await this.incrementBackfillUsageForCycle(tx, orgId, userId, currentCycle, workDate, now);
+      }
+
+      // What an admin fills in for someone is logged in createOrUpsertByAdmin.
+      if (!options?.filledInByAdmin) {
+        await this.auditService.createLog({
+          tx,
+          orgId,
+          actorUserId: userId,
+          actorRole: 'user',
+          action: 'timesheet_submitted',
+          subjectType: 'timesheet_submitted',
+          targetUserId: userId,
+          next: {
+            workDate: getYYYYMMDD(workDate),
+            usedLifeline: usesLifeline,
+            entries: normalizedEntries.map((entry) => ({
+              projectId: entry.projectId,
+              hours: entry.hours,
+              activities: entry.taskDescription,
+            })),
+          },
+        });
       }
 
       return {
@@ -1320,6 +1317,7 @@ export class TimesheetsService {
     const result = await this.createOrUpsert(timesheetDto, payload.userId, actor.orgId, {
       skipBackfillDeduction: true,
       enforceCurrentSalaryCycle: false,
+      filledInByAdmin: true,
     });
 
     const actorRole = this.getPrivilegedActorRole(actor.roles);
@@ -1824,6 +1822,7 @@ export class TimesheetsService {
         lockedAt: Date | null;
         createdAt: Date | null;
         updatedAt: Date | null;
+        editableUntil: Date | null;
         entries: Array<{
           id: number;
           projectId: number | null;
@@ -1855,6 +1854,9 @@ export class TimesheetsService {
         lockedAt: row.lockedAt ? new Date(row.lockedAt) : null,
         createdAt: row.createdAt ? new Date(row.createdAt) : null,
         updatedAt: row.updatedAt ? new Date(row.updatedAt) : null,
+        editableUntil: CLOSED_STATES.includes(row.state)
+          ? null
+          : this.editableUntil(workDate, row.createdAt ? new Date(row.createdAt) : null),
         entries: approvedEntries,
       });
     }
@@ -1872,6 +1874,7 @@ export class TimesheetsService {
         leaveTypeCode: leaveTypesTable.code,
         leaveTypeName: leaveTypesTable.name,
         reason: leaveRequestsTable.reason,
+        createdAt: leaveRequestsTable.createdAt,
       })
       .from(leaveRequestsTable)
       .innerJoin(
@@ -1916,6 +1919,9 @@ export class TimesheetsService {
           halfDaySegment: string | null;
           hours: number;
           reason: string | null;
+          startDate: string;
+          endDate: string;
+          deletableUntil: Date | null;
           leaveType: {
             id: number;
             code: string | null;
@@ -2024,6 +2030,9 @@ export class TimesheetsService {
               halfDaySegment: string | null;
               hours: number;
               reason: string | null;
+              startDate: string;
+              endDate: string;
+              deletableUntil: Date | null;
               leaveType: {
                 id: number;
                 code: string | null;
@@ -2045,6 +2054,9 @@ export class TimesheetsService {
           halfDaySegment: request.halfDaySegment ?? null,
           hours: request.durationType === 'half_day' ? HALF_DAY_HOURS : HOURS_PER_WORKING_DAY,
           reason: request.reason ?? null,
+          startDate: this.formatDateKey(requestStart),
+          endDate: this.formatDateKey(requestEnd),
+          deletableUntil: this.leavesService.ownDeleteDeadline(request),
           leaveType: {
             id: request.leaveTypeId,
             code: request.leaveTypeCode ?? null,
@@ -2146,6 +2158,7 @@ export class TimesheetsService {
         lockedAt: Date | null;
         createdAt: Date | null;
         updatedAt: Date | null;
+        editableUntil: Date | null;
       } & {
         entries: Array<{
           id: number;
@@ -2170,6 +2183,9 @@ export class TimesheetsService {
           durationType: string;
           halfDaySegment: string | null;
           hours: number;
+          startDate: string;
+          endDate: string;
+          deletableUntil: Date | null;
           leaveType: {
             id: number;
             code: string | null;
@@ -3943,6 +3959,90 @@ export class TimesheetsService {
     return occurrence === 2 || occurrence === 4;
   }
 
+  /**
+   * Moving your own entry to a past day costs a lifeline, like filling that day in, unless the
+   * day has used one already. Lifelines are counted per day, not per edit.
+   */
+  private async movingNeedsLifeline(
+    orgId: number,
+    userId: number,
+    from: Date,
+    to: Date,
+    now: Date,
+  ): Promise<boolean> {
+    if (from.getTime() === to.getTime() || !isBackfillWorkDate(to, now)) {
+      return false;
+    }
+
+    const cycle = SalaryCycleUtil.getCurrentSalaryCycle(now);
+    if (to < normalizeDate(cycle.start)) {
+      throw new BadRequestException(
+        `Timesheets can only be filled for dates within the current salary cycle (${cycle.cycleLabel})`,
+      );
+    }
+
+    const [used] = await this.database.connection
+      .select({ id: backfillDatesTable.id })
+      .from(backfillDatesTable)
+      .where(
+        and(
+          eq(backfillDatesTable.orgId, orgId),
+          eq(backfillDatesTable.userId, userId),
+          eq(backfillDatesTable.workDate, this.formatDateKey(to)),
+        ),
+      )
+      .limit(1);
+    if (used) {
+      return false;
+    }
+
+    const allowance = await this.getBackfillAllowanceForCycle(orgId, userId, cycle, now);
+    if (allowance.remaining <= 0) {
+      throw new BadRequestException(
+        `Backfilling (lifeline) is limited to ${allowance.limit} days per salary cycle. Lifelines reset on the 26th of each month at 7:01 AM.`,
+      );
+    }
+    return true;
+  }
+
+  /**
+   * A day has one entry per project: filling in more hours adds them to the entry that is there
+   * (see createOrUpsert), which would drop the hours of a second one.
+   */
+  private async assertOnlyEntryForProject(
+    entryId: number,
+    userId: number,
+    orgId: number,
+    projectId: number | null,
+    day: Date,
+  ) {
+    if (projectId === null) {
+      return;
+    }
+
+    const [other] = await this.database.connection
+      .select({ id: timesheetEntriesTable.id })
+      .from(timesheetEntriesTable)
+      .innerJoin(timesheetsTable, eq(timesheetEntriesTable.timesheetId, timesheetsTable.id))
+      .where(
+        and(
+          eq(timesheetsTable.userId, userId),
+          eq(timesheetsTable.orgId, orgId),
+          eq(timesheetsTable.workDate, day),
+          eq(timesheetEntriesTable.projectId, projectId),
+          eq(timesheetEntriesTable.status, 'approved'),
+          not(eq(timesheetEntriesTable.id, entryId)),
+        ),
+      )
+      .limit(1);
+
+    if (other) {
+      throw new BadRequestException(
+        'You already have an entry for this project on this day. Edit that entry instead.',
+      );
+    }
+  }
+
   async updateTimesheetEntry(
     entryId: number,
     targetUserId: number,
@@ -3978,6 +4078,7 @@ export class TimesheetsService {
         taskDescription: timesheetEntriesTable.taskDescription,
         dateOfExit: usersTable.dateOfExit,
         createdAt: timesheetsTable.createdAt,
+        state: timesheetsTable.state,
       })
       .from(timesheetEntriesTable)
       .innerJoin(
@@ -4002,7 +4103,18 @@ export class TimesheetsService {
       );
     }
 
+    const day = normalizeDate(
+      updateData.date ? new Date(updateData.date) : new Date(existingEntry.workDate),
+    );
+    let usesLifeline = false;
+
     if (!isPrivilegedAdmin) {
+      if (CLOSED_STATES.includes(existingEntry.state)) {
+        throw new BadRequestException(
+          `Cannot modify timesheet when it is ${existingEntry.state}`,
+        );
+      }
+
       const canEditOldDate = this.isTimesheetEditable(
         new Date(existingEntry.workDate),
         existingEntry.createdAt,
@@ -4042,7 +4154,15 @@ export class TimesheetsService {
               `Date can only be changed to one of the previous 3 working days: ${allowedDatesStr}`
             );
           }
+
+          usesLifeline = await this.movingNeedsLifeline(orgId, targetUserId, oldDate, newDate, now);
         }
+      }
+
+      const projectId = updateData.projectId ?? existingEntry.projectId;
+      const dayChanges = day.getTime() !== normalizeDate(new Date(existingEntry.workDate)).getTime();
+      if (dayChanges || projectId !== existingEntry.projectId) {
+        await this.assertOnlyEntryForProject(entryId, targetUserId, orgId, projectId, day);
       }
     }
 
@@ -4085,10 +4205,17 @@ export class TimesheetsService {
       const [project] = await db
         .select({
           name: projectsTable.name,
+          orgId: projectsTable.orgId,
         })
         .from(projectsTable)
         .where(eq(projectsTable.id, projectIdToCheck))
         .limit(1);
+
+      if (updateData.projectId !== undefined && Number(project?.orgId) !== orgId) {
+        throw new BadRequestException(
+          `Projects not found in organisation: ${updateData.projectId}`,
+        );
+      }
 
       if (project && project.name === 'Ad-hoc tasks') {
         const hoursToSet = updateData.hours ?? Number(existingEntry.hoursDecimal ?? 0);
@@ -4123,7 +4250,7 @@ export class TimesheetsService {
           ),
         );
 
-      if (targetTimesheet && !isPrivilegedAdmin && ["submitted", "approved", "locked"].includes(targetTimesheet.state)) {
+      if (targetTimesheet && !isPrivilegedAdmin && CLOSED_STATES.includes(targetTimesheet.state)) {
         throw new BadRequestException(`Cannot move entry to a timesheet that is ${targetTimesheet.state}`);
       }
 
@@ -4182,8 +4309,19 @@ export class TimesheetsService {
       .where(eq(timesheetEntriesTable.id, entryId))
       .returning();
 
+    if (usesLifeline) {
+      await this.incrementBackfillUsageForCycle(
+        db,
+        orgId,
+        targetUserId,
+        SalaryCycleUtil.getCurrentSalaryCycle(now),
+        day,
+        now,
+      );
+    }
+
     const actorRole = this.getPrivilegedActorRole(actor?.roles ?? []) || 'user';
-    
+
     await this.auditService.createLog({
       orgId,
       actorUserId: actor?.id,
