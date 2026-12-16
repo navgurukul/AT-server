@@ -22,8 +22,26 @@ version and the run turns red.
   one runs once, before the new version takes over, so it must also work for the version still
   running. In production, run `npm run db:apply` by hand before deploying (`-- --list` only shows
   what is waiting).
+- **The 2027 leave policy is already on.** `LEAVE_POLICY_2027_FROM` in `/opt/stub/dev.env` starts it
+  on 1 December 2026, and each deploy runs the leave policy job. Production starts on 1 January 2027.
 - **Go back to an earlier version:** revert the commit on `main`. In a hurry, on the server:
   `sudo /opt/stub/deploy.sh dev <full commit sha>`.
+
+## Leave Policy 2027 in production
+
+1. Take an RDS snapshot.
+2. Run `npm run db:apply` against the production database. It changes no one's leave.
+3. Deploy the `prod_release` branch before 1 January 2027. Leave `LEAVE_POLICY_2027_FROM` unset.
+4. As an admin, open `GET /api/v1/leave-allocation/policy/preview`. It shows what will change and who
+   will be skipped, and changes nothing. Fix missing employment types in the PnC sheet.
+5. The job runs at 00:10 on 1 January, and every night after that. Everyone's 2026 balances are kept
+   in `leave_balance_closings`.
+
+The rules (days, who gets what, comp-off) are in `src/common/leave-policy` and
+`src/modules/leaves/rules`. Run `npm test` after changing them.
+
+Not built yet: what happens to unused leave on 31 December 2027 (carrying privilege leave forward,
+paying out days above 30, wellness leave lapsing).
 
 ## One-time setup
 

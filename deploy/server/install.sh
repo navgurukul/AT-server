@@ -62,8 +62,10 @@ else
       echo "# To test one of those, set it to true and deploy again."
       echo "CRON_ENABLED=false"
       echo "OUTBOUND_ENABLED=false"
+      echo "# The 2027 leave policy starts early on Dev, so that it can be tried."
+      echo "LEAVE_POLICY_2027_FROM=2026-12-01"
       echo "# Copied from container '$DEV':"
-      grep -vE '^(PATH|HOME|HOSTNAME|PORT|NODE_VERSION|YARN_VERSION|CRON_ENABLED|OUTBOUND_ENABLED)=' <<<"$settings"
+      grep -vE '^(PATH|HOME|HOSTNAME|PORT|NODE_VERSION|YARN_VERSION|CRON_ENABLED|OUTBOUND_ENABLED|LEAVE_POLICY_2027_FROM)=' <<<"$settings"
     } > "$ENV_FILE.new"
     mv "$ENV_FILE.new" "$ENV_FILE"
   )

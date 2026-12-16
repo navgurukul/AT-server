@@ -11,7 +11,9 @@ import {
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Permissions } from '../../common/decorators/permissions.decorator';
+import { AuthenticatedUser } from '../../common/types/authenticated-user.interface';
 import { CreateHolidayDto } from './dto/create-holiday.dto';
 import { UpdateHolidayDto } from './dto/update-holiday.dto';
 import { HolidaysService } from './holidays.service';
@@ -24,11 +26,12 @@ export class HolidaysController {
   @Get()
   @Permissions('holiday:manage')
   list(
+    @CurrentUser() actor: AuthenticatedUser | undefined,
     @Query('orgId') orgId?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
   ) {
-    return this.holidaysService.list(orgId ? Number.parseInt(orgId, 10) : undefined, {
+    return this.holidaysService.list(orgId ? Number.parseInt(orgId, 10) : actor?.orgId, {
       from: from ?? undefined,
       to: to ?? undefined,
     });

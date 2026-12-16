@@ -1,5 +1,9 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { and, eq, gte, lte } from 'drizzle-orm';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { and, asc, eq, gte, lte } from 'drizzle-orm';
 
 import { DatabaseService } from '../../database/database.service';
 import { orgHolidaysTable } from '../../db/schema';
@@ -14,28 +18,45 @@ function normalizeDateString(input: string): string {
   return date.toISOString().slice(0, 10);
 }
 
+export interface HolidayListItem {
+  id: number | null;
+  orgId: number | null;
+  date: string;
+  name: string;
+  day: string;
+  isWorkingDay: boolean;
+  createdAt: Date | null;
+  updatedAt: Date | null;
+}
+
 @Injectable()
 export class HolidaysService {
   constructor(private readonly database: DatabaseService) {}
 
-  private fixedHolidaysForYear(year: number) {
+  private weekdayName(date: string): string {
+    return new Date(date).toLocaleDateString('en-US', {
+      weekday: 'long',
+      timeZone: 'UTC',
+    });
+  }
+
+  /** National holidays that apply every year, even with no row in the table. */
+  private fixedHolidaysForYear(year: number): HolidayListItem[] {
     const dates = [
-      { month: 1, day: 26, name: "Republic Day" },
-      { month: 8, day: 15, name: "Independence Day" },
-      { month: 10, day: 2, name: "Gandhi Jayanti" },
-      { month: 12, day: 31, name: "New Year's Eve" },
+      { monthDay: '01-26', name: 'Republic Day' },
+      { monthDay: '08-15', name: 'Independence Day' },
+      { monthDay: '10-02', name: 'Gandhi Jayanti' },
+      { monthDay: '12-31', name: "New Year's Eve" },
     ];
 
-    return dates.map((h) => {
-      const date = new Date(Date.UTC(year, h.month - 1, h.day));
-      const iso = date.toISOString().slice(0, 10);
-      const dayName = date.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+    return dates.map(({ monthDay, name }) => {
+      const date = `${year}-${monthDay}`;
       return {
         id: null,
         orgId: null,
-        date: iso,
-        name: h.name,
-        day: dayName,
+        date,
+        name,
+        day: this.weekdayName(date),
         isWorkingDay: false,
         createdAt: null,
         updatedAt: null,
@@ -43,35 +64,60 @@ export class HolidaysService {
     });
   }
 
-  async list(orgId: number | undefined, params: { from?: string; to?: string }) {
-    const from = params.from ? new Date(params.from) : undefined;
-    const to = params.to ? new Date(params.to) : undefined;
+  /**
+   * The organisation's holiday calendar, plus the fixed national holidays it
+   * doesn't list. With no dates it covers the current year.
+   */
+  async list(
+    orgId: number | undefined,
+    params: { from?: string; to?: string },
+  ): Promise<HolidayListItem[]> {
+    const { from, to } = this.resolveRange(params);
+    const byDate = new Map<string, HolidayListItem>();
 
-    if (!params.from && !params.to) {
-      const year = new Date().getUTCFullYear();
-      return this.fixedHolidaysForYear(year);
+    const lastYear = Number(to.slice(0, 4));
+    for (let year = Number(from.slice(0, 4)); year <= lastYear; year += 1) {
+      for (const holiday of this.fixedHolidaysForYear(year)) {
+        if (holiday.date >= from && holiday.date <= to) {
+          byDate.set(holiday.date, holiday);
+        }
+      }
     }
 
-    const startYear = from ? from.getUTCFullYear() : to ? to.getUTCFullYear() : new Date().getUTCFullYear();
-    const endYear = to ? to.getUTCFullYear() : startYear;
+    if (orgId !== undefined) {
+      const rows = await this.database.connection
+        .select()
+        .from(orgHolidaysTable)
+        .where(
+          and(
+            eq(orgHolidaysTable.orgId, orgId),
+            gte(orgHolidaysTable.date, from),
+            lte(orgHolidaysTable.date, to),
+          ),
+        )
+        .orderBy(asc(orgHolidaysTable.date));
 
-    const holidays: ReturnType<HolidaysService["fixedHolidaysForYear"]> = [];
-    for (let y = startYear; y <= endYear; y += 1) {
-      holidays.push(...this.fixedHolidaysForYear(y));
+      for (const row of rows) {
+        byDate.set(row.date, { ...row, day: this.weekdayName(row.date) });
+      }
     }
 
-    const filtered = holidays.filter((h) => {
-      const d = new Date(h.date);
-      if (from && d < from) {
-        return false;
-      }
-      if (to && d > to) {
-        return false;
-      }
-      return true;
-    });
+    return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }
 
-    return filtered;
+  private resolveRange(params: { from?: string; to?: string }) {
+    const parse = (value: string) => {
+      try {
+        return normalizeDateString(value);
+      } catch {
+        throw new BadRequestException('from and to must be valid dates');
+      }
+    };
+    const from = params.from ? parse(params.from) : undefined;
+    const to = params.to ? parse(params.to) : undefined;
+    const year = (from ?? to ?? new Date().toISOString()).slice(0, 4);
+
+    return { from: from ?? `${year}-01-01`, to: to ?? `${year}-12-31` };
   }
 
   async create(payload: CreateHolidayDto) {
