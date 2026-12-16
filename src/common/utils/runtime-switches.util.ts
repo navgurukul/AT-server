@@ -2,7 +2,7 @@
  * On/off switches for side effects. They are read from the environment each time they are
  * checked, so they work however the settings were loaded.
  *
- * Production leaves both unset (or "true"). Every other copy of STUB (staging, dev, a laptop)
+ * Production leaves both unset (or "true"). Every other copy of STUB (Dev, a laptop)
  * sets both to "false", so that it never runs the daily jobs or messages real people.
  */
 const isSwitchedOff = (value: string | undefined): boolean =>

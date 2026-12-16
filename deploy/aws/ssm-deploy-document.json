@@ -1,15 +1,15 @@
 {
   "schemaVersion": "2.2",
-  "description": "Deploy one commit of the STUB backend (navgurukul/AT-server) on this server by running /opt/stub/deploy.sh. It accepts only a known environment and a full commit SHA, so the GitHub deploy role cannot run anything else.",
+  "description": "Deploy one commit of the STUB backend (navgurukul/AT-server) to Dev by running /opt/stub/deploy.sh. It accepts only the environment dev and a full commit SHA, so the GitHub deploy role cannot run anything else.",
   "parameters": {
     "Environment": {
       "type": "String",
-      "description": "Environment to deploy",
-      "allowedValues": ["staging"]
+      "description": "Which environment to deploy.",
+      "allowedValues": ["dev"]
     },
     "Sha": {
       "type": "String",
-      "description": "Full 40-character commit SHA",
+      "description": "Full commit SHA to deploy.",
       "allowedPattern": "^[0-9a-f]{40}$"
     }
   },
