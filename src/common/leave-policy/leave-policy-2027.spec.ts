@@ -5,6 +5,7 @@ import {
   Person,
   entitlementDays,
   internLeaveMonths,
+  isBlockedInNotice,
   isLeavePolicyOn,
   isProbationDone,
   leaveKindOf,
@@ -66,11 +67,40 @@ test('leave types are recognised by name, then by code', () => {
     ['Comp Off', 'COMP_OFF', null],
     ['Leave Without Pay', 'LWP', null],
     ['Maternity Leave', 'ML', null],
-    ['Parental Leave', 'PL2', null],
+    ['Parental Leave', 'PL', null],
+    ['Paternity Leave', 'PL', null],
+    ['Earned Leave', 'PL', 'privilege'],
     ['Adoption Leave (Adoptive Mother)', 'ADOPTION_MOTHER', null],
     ['SRS Leave', 'SRS', null],
   ];
   for (const [name, code, kind] of expected) assert.equal(leaveKindOf({ name, code }), kind, name);
+});
+
+test('what can be requested during the notice period', () => {
+  const blocked: Array<[string, string]> = [
+    ['Privilege Leave', 'PL'],
+    ['Casual Leave', 'CL'],
+    ['L&D Leave', 'LDL'],
+    ['Vipassana Course Leave', 'VCL'],
+    ['Vipassana Seva Leave', 'VS'],
+    ['Wedding Leave', 'WDL'],
+    ['Exam Leave', 'EL'],
+    ['SRS Leave', 'SRS'],
+    ['Sex Reassignment Surgery', 'SRS_LEAVE'],
+  ];
+  const allowed: Array<[string, string]> = [
+    ['Wellness Leave', 'WL'],
+    ['Bereavement Leave', 'BL'],
+    ['Election Leave', 'EL'],
+    ['Intern Leave', 'INTERN'],
+    ['Comp Off', 'COMP_OFF'],
+    ['Leave Without Pay', 'LWP'],
+    ['Maternity Leave', 'ML'],
+    ['Parental Leave', 'PL'],
+    ['Miscarriage Leave', 'MISCARRIAGE'],
+  ];
+  for (const [name, code] of blocked) assert.equal(isBlockedInNotice({ name, code }), true, name);
+  for (const [name, code] of allowed) assert.equal(isBlockedInNotice({ name, code }), false, name);
 });
 
 const employee: Person = { staff: 'employee', alumni: false, probationDone: true };

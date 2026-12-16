@@ -250,16 +250,20 @@ export class LeavePolicyService {
     if (existing.length === 0) return null;
 
     for (const type of NEW_LEAVE_TYPES) {
+      const kind = leaveKindOf(type);
+      const hasCode = (row: { code: string }) => row.code.trim().toUpperCase() === type.code;
       const present = existing.some(
         (row) =>
-          row.code.trim().toUpperCase() === type.code ||
-          row.name.trim().toLowerCase() === type.name.toLowerCase(),
+          row.name.trim().toLowerCase() === type.name.toLowerCase() ||
+          (kind ? leaveKindOf(row) === kind : hasCode(row)),
       );
       if (present) continue;
 
+      // Parental leave may have the code PL already, and the website tells leaves apart by code.
+      const code = kind && existing.some(hasCode) ? kind.toUpperCase() : type.code;
       const [created] = await tx
         .insert(leaveTypesTable)
-        .values({ orgId, ...type, paid: true, requiresApproval: true, createdAt: new Date() })
+        .values({ orgId, ...type, code, paid: true, requiresApproval: true, createdAt: new Date() })
         .returning({ id: leaveTypesTable.id });
       // Leave can only be requested for a type with a policy row. This trigger keeps the
       // allocation rules from before 2027 from using it.

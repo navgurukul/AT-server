@@ -65,19 +65,26 @@ export type LeaveKind =
   | 'exam'
   | 'election';
 
+interface LeaveTypeLabels {
+  name?: string | null;
+  code?: string | null;
+}
+
+const clean = (value?: string | null) =>
+  (value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+const FAMILY_LEAVE = /maternity|paternity|parental|adopti|miscarriage|tubectomy|commissioning/;
+
 /**
  * Which of the policy's leaves a row in leave_types is, by its name and then its code. Leaves
  * that PnC grants by hand (maternity and other family leave, SRS, leave without pay) and
  * comp-off give null: the leave policy job never touches their balances.
  */
-export function leaveKindOf(leaveType: {
-  name?: string | null;
-  code?: string | null;
-}): LeaveKind | null {
-  const clean = (value?: string | null) =>
-    (value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+export function leaveKindOf(leaveType: LeaveTypeLabels): LeaveKind | null {
   const name = clean(leaveType.name).replace(/ leaves?$/, '');
   const code = clean(leaveType.code).replace(/ leaves?$/, '');
+  // Parental leave can have the code PL too.
+  if (FAMILY_LEAVE.test(name)) return null;
 
   const match = (value: string): LeaveKind | null => {
     if (/^(privilege|privileged)$/.test(value)) return 'privilege';
@@ -97,6 +104,26 @@ export function leaveKindOf(leaveType: {
 
   const byShortCode: Record<string, LeaveKind> = { pl: 'privilege', wl: 'wellness', cl: 'casual' };
   return match(name) ?? match(code) ?? byShortCode[code] ?? null;
+}
+
+export function isSrsLeave(leaveType: LeaveTypeLabels): boolean {
+  return /\bsrs\b|reassignment/.test(`${clean(leaveType.name)} ${clean(leaveType.code)}`);
+}
+
+const BLOCKED_IN_NOTICE: ReadonlySet<LeaveKind> = new Set([
+  'privilege',
+  'casual',
+  'learning',
+  'vipassana_course',
+  'vipassana_seva',
+  'wedding',
+  'exam',
+]);
+
+/** Leave that can't be requested for someone's notice period. */
+export function isBlockedInNotice(leaveType: LeaveTypeLabels): boolean {
+  const kind = leaveKindOf(leaveType);
+  return kind ? BLOCKED_IN_NOTICE.has(kind) : isSrsLeave(leaveType);
 }
 
 /** Leave types the policy adds. The job creates the ones an organisation doesn't have. */

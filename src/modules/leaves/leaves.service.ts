@@ -54,6 +54,9 @@ import { GrantCompOffDto } from "./dto/grant-comp-off.dto";
 import { RevokeCompOffDto } from "./dto/revoke-comp-off.dto";
 import { UpdateAllocatedLeaveDto } from "./dto/update-allocated-leave.dto";
 import {
+  isBlockedInNotice,
+  isSrsLeave,
+  leaveKindOf,
   leavePolicyStart,
   staffKindOf,
 } from "../../common/leave-policy/leave-policy-2027";
@@ -537,10 +540,11 @@ export class LeavesService {
       );
     }
 
+    // Everyone sees every leave type, so that PnC can set the days for any of them.
     const rows = await db
       .select({
         id: leaveBalancesTable.id,
-        leaveTypeId: leaveBalancesTable.leaveTypeId,
+        leaveTypeId: leaveTypesTable.id,
         balanceHours: leaveBalancesTable.balanceHours,
         pendingHours: leaveBalancesTable.pendingHours,
         bookedHours: leaveBalancesTable.bookedHours,
@@ -554,20 +558,24 @@ export class LeavesService {
           requiresApproval: leaveTypesTable.requiresApproval,
         },
       })
-      .from(leaveBalancesTable)
-      .innerJoin(
-        leaveTypesTable,
-        eq(leaveBalancesTable.leaveTypeId, leaveTypesTable.id)
+      .from(leaveTypesTable)
+      .leftJoin(
+        leaveBalancesTable,
+        and(
+          eq(leaveBalancesTable.leaveTypeId, leaveTypesTable.id),
+          eq(leaveBalancesTable.userId, userId)
+        )
       )
       .where(
         and(
-          eq(leaveBalancesTable.userId, userId),
+          eq(leaveTypesTable.orgId, Number(userOrg?.orgId ?? 0)),
           eq(leaveTypesTable.isActive, true)
         )
       );
 
     const balances = rows.map((row) => ({
-      id: row.id,
+      // The website needs a different id for each line, also where there is no balance yet.
+      id: row.id ?? -row.leaveTypeId,
       leaveTypeId: row.leaveTypeId,
       balanceHours: this.normalizeHours(Number(row.balanceHours ?? 0)),
       pendingHours: this.normalizeHours(Number(row.pendingHours ?? 0)),
@@ -578,19 +586,16 @@ export class LeavesService {
     }));
 
     // Calculate dynamic summary values from leave_balances
-    const earnLeaveCodes = new Set([
-      "PL",
-      "INTERN",
-      "CL",
-      "WL",
-      COMP_OFF_LEAVE_CODE,
-    ]);
+    const earnedKinds = ["privilege", "intern", "casual", "wellness"];
 
     let sumBalanceHours = 0;
     let sumAllocatedHours = 0;
 
     for (const b of balances) {
-      if (b.leaveType?.code && earnLeaveCodes.has(b.leaveType.code)) {
+      if (
+        earnedKinds.includes(leaveKindOf(b.leaveType) ?? "") ||
+        b.leaveType.code === COMP_OFF_LEAVE_CODE
+      ) {
         sumBalanceHours += b.balanceHours;
         sumAllocatedHours += b.allocatedHours;
       }
@@ -1078,6 +1083,7 @@ export class LeavesService {
       throw new NotFoundException(`User with ID ${userId} not found`);
     }
 
+    let overlapsNoticePeriod = false;
     if (user.dateOfExit) {
       const startDateStr = getYYYYMMDD(startDate);
       const endDateStr = getYYYYMMDD(endDate);
@@ -1089,18 +1095,11 @@ export class LeavesService {
         throw new BadRequestException('Leave request cannot exceed Date of Exit');
       }
 
-      // Block restricted leave types if the leave request overlaps the notice period
       const exitDate = new Date(exitDateStr + 'T00:00:00Z');
       const noticeStartDate = new Date(exitDate.getTime() - 30 * 24 * 60 * 60 * 1000);
       const noticeStartStr = getYYYYMMDD(noticeStartDate);
 
-      const overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
-      if (overlapsNoticePeriod) {
-        const restrictedLeaveTypeIds = [2, 13, 14, 15, 10, 1]; // CL (2), L&D (13), VS (14), VCL (15), Wedding (10), EL (1)
-        if (restrictedLeaveTypeIds.includes(payload.leaveTypeId)) {
-          throw new BadRequestException('Cannot apply for or modify restricted leaves during the notice period.');
-        }
-      }
+      overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
     }
 
     if (endDate < startDate) {
@@ -1132,6 +1131,10 @@ export class LeavesService {
         throw new NotFoundException(
           "Leave type not found for this organisation"
         );
+      }
+
+      if (overlapsNoticePeriod && isBlockedInNotice(leaveType)) {
+        throw new BadRequestException('Cannot apply for or modify restricted leaves during the notice period.');
       }
 
       const isBereavementLeave = this.isBereavementLeaveType(leaveType);
@@ -1349,9 +1352,7 @@ export class LeavesService {
         leaveType.code === LWP_LEAVE_CODE ||
         (leaveType.name?.toLowerCase().includes("without pay") ?? false);
 
-      const shouldAutoApprove =
-        isLWP ||
-        (isPaidLeave && !requiresApproval);
+      const shouldAutoApprove = !isLWP && isPaidLeave && !requiresApproval;
 
       // Check if this is an LWP (Leave Without Pay) leave type
 
@@ -1712,6 +1713,7 @@ export class LeavesService {
         throw new NotFoundException("Leave request not found");
       }
 
+      let overlapsNoticePeriod = false;
       if (existingRequest.dateOfExit) {
         const startDateStr = getYYYYMMDD(startDate);
         const endDateStr = getYYYYMMDD(endDate);
@@ -1721,18 +1723,11 @@ export class LeavesService {
           throw new BadRequestException('Leave request cannot exceed Date of Exit');
         }
 
-        // Block restricted leave types if the leave request overlaps the notice period
         const exitDate = new Date(exitDateStr + 'T00:00:00Z');
         const noticeStartDate = new Date(exitDate.getTime() - 30 * 24 * 60 * 60 * 1000);
         const noticeStartStr = getYYYYMMDD(noticeStartDate);
 
-        const overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
-        if (overlapsNoticePeriod) {
-          const restrictedLeaveTypeIds = [2, 13, 14, 15, 10, 1]; // CL (2), L&D (13), VS (14), VCL (15), Wedding (10), EL (1)
-          if (restrictedLeaveTypeIds.includes(payload.leaveTypeId)) {
-            throw new BadRequestException('Cannot apply for or modify restricted leaves during the notice period.');
-          }
-        }
+        overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
       }
       checkAdminSelfAction(actor, existingRequest.userId.toString());
 
@@ -1781,6 +1776,10 @@ export class LeavesService {
           targetLeaveType.id !== existingRequest.leaveTypeId)
       ) {
         throw new NotFoundException("Leave type not found for this organisation");
+      }
+
+      if (overlapsNoticePeriod && isBlockedInNotice(targetLeaveType)) {
+        throw new BadRequestException('Cannot apply for or modify restricted leaves during the notice period.');
       }
 
       const [policy] = await tx
@@ -2150,11 +2149,15 @@ export class LeavesService {
       }
 
       // Privilege and intern leave take the place of casual leave from 2027.
+      const kind = leaveKindOf({
+        code: existingRequest.leaveTypeCode,
+        name: existingRequest.leaveTypeName,
+      });
       const canBeDeleted =
         existingRequest.leaveTypeCode === "casual" ||
         existingRequest.leaveTypeCode === "casual_leave" ||
-        existingRequest.leaveTypeCode === "PL" ||
-        existingRequest.leaveTypeCode === "INTERN" ||
+        kind === "privilege" ||
+        kind === "intern" ||
         (existingRequest.leaveTypeName?.toLowerCase().includes("casual") ?? false);
 
       if (!canBeDeleted) {
@@ -5844,7 +5847,7 @@ export class LeavesService {
 
     if (!row) {
       throw new BadRequestException(
-        "Leave balance not found for user and leave type"
+        "Insufficient leave balance for this leave type"
       );
     }
 
@@ -6064,7 +6067,6 @@ export class LeavesService {
 
     // 2. Filter in-memory using timezone-safe comparison
     const todayStr = getYYYYMMDD(new Date());
-    const restrictedLeaveTypeIds = [2, 13, 14, 15, 10, 1]; // CL (2), L&D (13), VS (14), VCL (15), Wedding (10), EL (1)
 
     const leavesToProcess: typeof expiredLeaves = [];
     for (const leave of expiredLeaves) {
@@ -6080,7 +6082,9 @@ export class LeavesService {
       const isCurrentlyInNoticePeriod = todayStr >= noticeStartStr && todayStr <= exitDateStr;
       
       const overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
-      const isRestrictedType = restrictedLeaveTypeIds.includes(leave.leaveTypeId);
+      const leaveType = { code: leave.leaveTypeCode, name: leave.leaveTypeName };
+      // SRS leave stays: it is medical, so PnC decides about what is already there.
+      const isRestrictedType = isBlockedInNotice(leaveType) && !isSrsLeave(leaveType);
 
       const isRestrictedInNotice = isCurrentlyInNoticePeriod && overlapsNoticePeriod && isRestrictedType;
 
