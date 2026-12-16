@@ -1,17 +1,11 @@
-/**
- * Runs the leave policy job against a real, empty Postgres. Skipped unless TEST_DATABASE_URL is
- * set, and it refuses any database that is not on this computer, because it deletes everything.
- *
- *   TEST_DATABASE_URL=postgres://postgres:local@127.0.0.1:55471/stub_test npm test
- */
+/** Runs the leave policy job against a local Postgres, see src/testing/local-db.ts. */
 import { strict as assert } from 'node:assert';
 import { after, before, beforeEach, mock, test } from 'node:test';
 
 import { and, eq } from 'drizzle-orm';
-import { Pool } from 'pg';
 
 import { DatabaseService } from '../../database/database.service';
-import { DrizzleDatabase, createDrizzleClient } from '../../database/drizzle.provider';
+import { DrizzleDatabase } from '../../database/drizzle.provider';
 import {
   leaveBalanceClosingsTable,
   leaveBalancesTable,
@@ -20,17 +14,13 @@ import {
   orgsTable,
   usersTable,
 } from '../../db/schema';
+import { localDatabase, skip } from '../../testing/local-db';
 import { CalendarService } from '../calendar/calendar.service';
 import { LeavesService } from '../leaves/leaves.service';
 import { LeavePolicyService } from './leave-policy.service';
 
-const url = process.env.TEST_DATABASE_URL;
-const skip = url ? false : 'TEST_DATABASE_URL is not set';
-if (url && !['127.0.0.1', 'localhost'].includes(new URL(url).hostname)) {
-  throw new Error('TEST_DATABASE_URL must be a database on this computer');
-}
-
-let pool: Pool;
+let close: () => Promise<void>;
+let reset: () => Promise<void>;
 let db: DrizzleDatabase;
 let job: LeavePolicyService;
 let orgId: number;
@@ -154,8 +144,7 @@ async function giveBack(userId: number, code: string, day: string, count: number
 
 before(() => {
   if (skip) return;
-  pool = new Pool({ connectionString: url });
-  db = createDrizzleClient(pool);
+  ({ db, reset, close } = localDatabase());
   const database = new DatabaseService(db);
   job = new LeavePolicyService(database, new CalendarService(database));
 });
@@ -164,7 +153,7 @@ beforeEach(async () => {
   if (skip) return;
   mock.timers.reset();
   delete process.env.LEAVE_CASUAL_CARRY_DAYS;
-  await pool.query('TRUNCATE orgs, users, leave_types RESTART IDENTITY CASCADE');
+  await reset();
   const [org] = await db
     .insert(orgsTable)
     .values({ name: 'Test', code: 'TEST', status: 'active' })
@@ -187,7 +176,7 @@ beforeEach(async () => {
 
 after(async () => {
   mock.timers.reset();
-  await pool?.end();
+  await close?.();
 });
 
 test('1 January 2027: casual leave lapses when nothing is set', { skip }, async () => {

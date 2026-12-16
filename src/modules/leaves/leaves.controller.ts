@@ -28,6 +28,7 @@ import { BulkReviewLeaveIdsDto } from "./dto/bulk-review-leave-ids.dto";
 import { GrantCompOffDto } from "./dto/grant-comp-off.dto";
 import { RevokeCompOffDto } from "./dto/revoke-comp-off.dto";
 import { UpdateAllocatedLeaveDto } from "./dto/update-allocated-leave.dto";
+import { CompOffStatus } from "../../db/schema";
 import { LeavesService } from "./leaves.service";
 
 const CREATE_LEAVE_MULTIPART_SCHEMA_SELF = {
@@ -205,15 +206,7 @@ export class LeavesController {
     @Query("workDate") workDate: string | undefined,
     @Query("holidayType") holidayType: string | undefined,
     @Query("status")
-    status:
-      | "pending"
-      | "granted"
-      | "expired"
-      | "revoked"
-      | "availed"
-      | "partial_availed"
-      | "warning"
-      | undefined,
+    status: CompOffStatus | undefined,
     @CurrentUser() actor: AuthenticatedUser | undefined
   ) {
     if (!actor) {
@@ -238,15 +231,7 @@ export class LeavesController {
     @Query("workDate") workDate?: string,
     @Query("holidayType") holidayType?: string,
     @Query("status")
-    status:
-      | "pending"
-      | "granted"
-      | "expired"
-      | "revoked"
-      | "availed"
-      | "partial_availed"
-      | "warning"
-      | undefined = undefined
+    status: CompOffStatus | undefined = undefined
   ) {
     if (!actor) {
       return null;
@@ -280,6 +265,32 @@ export class LeavesController {
       return null;
     }
     return this.leavesService.grantCompOffCredit(actor, payload);
+  }
+
+  @Post("comp-offs/:id/approve")
+  @Permissions("leave:approve:team")
+  approveCompOff(
+    @Param("id", ParseIntPipe) creditId: number,
+    @Body() payload: RevokeCompOffDto,
+    @CurrentUser() actor: AuthenticatedUser | undefined
+  ) {
+    if (!actor) {
+      return null;
+    }
+    return this.leavesService.reviewCompOffRequest(actor, creditId, "approve", payload?.reason);
+  }
+
+  @Post("comp-offs/:id/reject")
+  @Permissions("leave:approve:team")
+  rejectCompOff(
+    @Param("id", ParseIntPipe) creditId: number,
+    @Body() payload: RevokeCompOffDto,
+    @CurrentUser() actor: AuthenticatedUser | undefined
+  ) {
+    if (!actor) {
+      return null;
+    }
+    return this.leavesService.reviewCompOffRequest(actor, creditId, "reject", payload?.reason);
   }
 
   @Post("comp-offs/:id/revoke")

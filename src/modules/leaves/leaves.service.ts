@@ -45,6 +45,7 @@ import {
   userRoles,
   usersTable,
   users,
+  CompOffStatus,
 } from "../../db/schema";
 import { CalendarService } from "../calendar/calendar.service";
 import { AuditService } from "../audit/audit.service";
@@ -84,14 +85,7 @@ interface ListCompOffParams {
   email?: string;
   workDate?: string;
   holidayType?: string;
-  status?:
-  | "pending"
-  | "granted"
-  | "expired"
-  | "revoked"
-  | "availed"
-  | "partial_availed"
-  | "warning";
+  status?: CompOffStatus;
 }
 
 interface CompOffCreditListRow {
@@ -108,6 +102,7 @@ interface CompOffCreditListRow {
 }
 
 export interface MyCompOffCreditItem {
+  id: number;
   workDate: string | Date;
   holidayType: string;
   duration: "full_day" | "half_day" | string;
@@ -115,15 +110,9 @@ export interface MyCompOffCreditItem {
   creditedHours: number;
   availedDate: Date | string | null;
   expireDate: Date | string;
-  status:
-  | "pending"
-  | "granted"
-  | "expired"
-  | "revoked"
-  | "availed"
-  | "partial_availed"
-  | "warning"
-  | string;
+  status: CompOffStatus | string;
+  /** True when it waits for an answer and the viewer may give it. */
+  canReview: boolean;
 }
 
 export interface MyCompOffCreditsSummary {
@@ -2618,6 +2607,11 @@ export class LeavesService {
     const now = new Date();
 
     checkAdminSelfAction(actor, payload.userId.toString());
+    if (Number(payload.userId) === Number(actor.id)) {
+      throw new ForbiddenException(
+        "You can't raise a comp-off for yourself. Fill in your timesheet and your manager gets the request"
+      );
+    }
     return db.transaction(async (tx) => {
       // Validate user exists and actor has permission
       const [targetUser] = await tx
@@ -2746,6 +2740,18 @@ export class LeavesService {
       }
 
       const expiresAt = getCompOffExpiryAt(workDate);
+
+      // Raising it answers the employee's own request for this day, so that one goes away.
+      await tx
+        .delete(compOffCreditsTable)
+        .where(
+          and(
+            eq(compOffCreditsTable.orgId, actor.orgId),
+            eq(compOffCreditsTable.userId, payload.userId),
+            eq(compOffCreditsTable.workDate, sql`CAST(${workDateKey} AS date)`),
+            eq(compOffCreditsTable.status, "requested")
+          )
+        );
 
       // Create comp-off request in pending state. Balance will be updated only after timesheet is filled.
       const [workRequest] = await tx
@@ -3094,7 +3100,9 @@ export class LeavesService {
     let results = await this.mapCreditsToMyCompOffResponse(actor, credits);
     results = this.filterCompOffCreditsBySearch(results, filters ?? {});
 
-    const nonPendingCount = results.filter((c) => c.status !== "pending").length;
+    const nonPendingCount = results.filter(
+      (c) => !["pending", "requested", "rejected"].includes(c.status)
+    ).length;
     const statusTotals = this.buildCompOffStatusTotals(results);
 
     return {
@@ -3116,7 +3124,7 @@ export class LeavesService {
     };
 
     for (const credit of credits) {
-      if (credit.status === "pending") {
+      if (["pending", "requested", "rejected"].includes(credit.status)) {
         continue;
       }
 
@@ -3318,6 +3326,8 @@ export class LeavesService {
     }
 
     return credits.map((credit) => ({
+      id: credit.id,
+      canReview: credit.status === "requested" && credit.userId !== actor.id,
       workDate: credit.workDate,
       holidayType: this.getHolidayType(
         credit.workDate,
@@ -3503,6 +3513,204 @@ export class LeavesService {
   }
 
 
+  /**
+   * The manager's answer to a comp-off request that came from the employee's timesheet. Approving
+   * credits what the timesheet says now, not what it said when the request was made.
+   */
+  async reviewCompOffRequest(
+    actor: AuthenticatedUser,
+    creditId: number,
+    action: "approve" | "reject",
+    reason?: string
+  ): Promise<{ id: number; status: CompOffStatus; creditedHours: number }> {
+    return this.database.connection.transaction(async (tx) => {
+      const [credit] = await tx
+        .select()
+        .from(compOffCreditsTable)
+        .where(
+          and(
+            eq(compOffCreditsTable.id, creditId),
+            eq(compOffCreditsTable.orgId, actor.orgId)
+          )
+        )
+        .for("update")
+        .limit(1);
+
+      if (!credit) {
+        throw new NotFoundException("Comp-off request not found");
+      }
+      if (credit.userId === actor.id) {
+        throw new ForbiddenException("You can't approve or reject your own comp-off");
+      }
+      if (
+        !this.hasOrgWideCompOffAccess(actor) &&
+        !(await this.isManagerInHierarchy(tx, credit.userId, actor.id))
+      ) {
+        throw new ForbiddenException(
+          "Only administrators or a manager in the reporting chain can review this comp-off"
+        );
+      }
+      if (credit.status !== "requested") {
+        throw new BadRequestException(
+          `This comp-off request is not waiting for approval (it is ${credit.status})`
+        );
+      }
+
+      const now = new Date();
+      const note = reason?.trim()
+        ? `${action === "approve" ? "Approved" : "Rejected"}: ${reason.trim()}`
+        : credit.notes;
+
+      if (action === "reject") {
+        await tx
+          .update(compOffCreditsTable)
+          .set({ status: "rejected", notes: note, updatedAt: now })
+          .where(eq(compOffCreditsTable.id, credit.id));
+      } else {
+        if (new Date(credit.expiresAt) < now) {
+          throw new BadRequestException("This comp-off has expired and can't be approved any more");
+        }
+        const worked = await this.offDayTimesheet(tx, credit.orgId, credit.userId, credit.workDate);
+        // From here it is the same as a request raised by a manager whose timesheet has come in.
+        await tx
+          .update(compOffCreditsTable)
+          .set({ status: "pending", durationType: "full_day", notes: note, updatedAt: now })
+          .where(eq(compOffCreditsTable.id, credit.id));
+        const granted =
+          worked !== null &&
+          (await this.processCompOffCredit(tx, credit.id, worked.id, worked.hours));
+        if (!granted) {
+          throw new BadRequestException(
+            "The timesheet for this day no longer has enough hours for a comp-off"
+          );
+        }
+        await tx
+          .update(compOffCreditsTable)
+          .set({ durationType: getCompOffDuration(credit.workDate, worked.hours) ?? "full_day" })
+          .where(eq(compOffCreditsTable.id, credit.id));
+      }
+
+      const [updated] = await tx
+        .select({
+          id: compOffCreditsTable.id,
+          status: compOffCreditsTable.status,
+          creditedHours: compOffCreditsTable.creditedHours,
+        })
+        .from(compOffCreditsTable)
+        .where(eq(compOffCreditsTable.id, credit.id));
+
+      const actorRole = this.getPrivilegedActorRole(actor.roles ?? []);
+      if (actorRole) {
+        await this.auditService.createLog({
+          tx,
+          orgId: actor.orgId,
+          actorUserId: actor.id,
+          actorRole,
+          action: "comp_off_modified",
+          subjectType: "comp_off_modified",
+          targetUserId: credit.userId,
+          prev: { status: credit.status, notes: credit.notes ?? null },
+          next: { status: updated.status, creditedHours: Number(updated.creditedHours), notes: note },
+        });
+      }
+
+      return { ...updated, creditedHours: Number(updated.creditedHours) };
+    });
+  }
+
+  private async offDayTimesheet(
+    tx: DatabaseService["connection"],
+    orgId: number,
+    userId: number,
+    workDate: Date | string
+  ): Promise<{ id: number; hours: number } | null> {
+    const [row] = await tx
+      .select({ id: timesheetsTable.id, hours: timesheetsTable.totalHours })
+      .from(timesheetsTable)
+      .where(
+        and(
+          eq(timesheetsTable.orgId, orgId),
+          eq(timesheetsTable.userId, userId),
+          eq(timesheetsTable.workDate, this.normalizeDateUTC(new Date(workDate)))
+        )
+      )
+      .limit(1);
+    return row ? { id: row.id, hours: Number(row.hours ?? 0) } : null;
+  }
+
+  /**
+   * Keeps the comp-off request for an off day in step with the timesheet: asks the manager when
+   * someone has worked enough hours and nobody has raised or answered a comp-off for that day,
+   * and takes the request back when the hours are gone. It reads the timesheet itself, because
+   * an entry can have moved to another day.
+   */
+  private async syncCompOffRequest(
+    tx: DatabaseService["connection"],
+    orgId: number,
+    userId: number,
+    workDate: Date
+  ) {
+    const workDateKey = this.formatDateKey(this.normalizeDateUTC(new Date(workDate)));
+    const forThisDay = and(
+      eq(compOffCreditsTable.orgId, orgId),
+      eq(compOffCreditsTable.userId, userId),
+      eq(compOffCreditsTable.workDate, sql`CAST(${workDateKey} AS date)`)
+    );
+    const worked = await this.offDayTimesheet(tx, orgId, userId, workDate);
+    const duration = worked ? getCompOffDuration(workDate, worked.hours) : null;
+
+    if (!worked || !duration) {
+      await tx
+        .delete(compOffCreditsTable)
+        .where(and(forThisDay, eq(compOffCreditsTable.status, "requested")));
+      return;
+    }
+
+    const existing = await tx
+      .select({ id: compOffCreditsTable.id, status: compOffCreditsTable.status })
+      .from(compOffCreditsTable)
+      .where(forThisDay);
+    if (existing.length > 0) {
+      await tx
+        .update(compOffCreditsTable)
+        .set({
+          durationType: duration,
+          timesheetHours: worked.hours.toFixed(2),
+          updatedAt: new Date(),
+        })
+        .where(and(forThisDay, eq(compOffCreditsTable.status, "requested")));
+      return;
+    }
+
+    const expiresAt = getCompOffExpiryAt(workDate);
+    if (expiresAt < new Date()) return;
+
+    const [user] = await tx
+      .select({ managerId: usersTable.managerId, employmentType: usersTable.employmentType })
+      .from(usersTable)
+      .where(eq(usersTable.id, userId))
+      .limit(1);
+    if (!user || !this.canEarnCompOff(user.employmentType, workDate)) return;
+
+    // The timesheet is not linked yet: a linked one can't be deleted.
+    await tx
+      .insert(compOffCreditsTable)
+      .values({
+        orgId,
+        userId,
+        // Without a manager only an admin can answer.
+        managerId: user.managerId ? Number(user.managerId) : userId,
+        createdBy: userId,
+        workDate: sql`CAST(${workDateKey} AS date)`,
+        durationType: duration,
+        creditedHours: "0.00",
+        timesheetHours: worked.hours.toFixed(2),
+        status: "requested",
+        expiresAt,
+      })
+      .onConflictDoNothing();
+  }
+
   private canEarnCompOff(
     employmentType: string | null,
     workDate: Date | string,
@@ -3686,6 +3894,22 @@ export class LeavesService {
         })
         .where(inArray(compOffCreditsTable.id, staleRequestIds));
     }
+
+    await tx
+      .update(compOffCreditsTable)
+      .set({
+        status: "expired",
+        notes: "Expired because the request was not answered before the comp-off expiry date.",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(compOffCreditsTable.orgId, orgId),
+          eq(compOffCreditsTable.userId, userId),
+          eq(compOffCreditsTable.status, "requested"),
+          lt(compOffCreditsTable.expiresAt, now)
+        )
+      );
   }
 
   /**
@@ -3702,8 +3926,15 @@ export class LeavesService {
     const db = this.database.connection;
     const workDateKey = this.formatDateKey(workDate);
 
+    // Before the transaction: the calendar uses its own connection, and waiting for a second one
+    // while holding the first can block every request.
+    const { isWorkingDay } = await this.calendarService.getDayInfo(orgId, workDate);
+
     return db.transaction(async (tx) => {
       await this.expireStalePendingCompOffRequests(tx, orgId, userId, new Date());
+      if (!isWorkingDay) {
+        await this.syncCompOffRequest(tx, orgId, userId, workDate);
+      }
 
       const eligibility = this.calculateCompOffEligibility(
         workDate,
@@ -5243,6 +5474,9 @@ export class LeavesService {
     userId: number,
     orgId: number
   ) {
+    // First, because someone can have a request before they ever had a comp-off balance.
+    await this.expirePendingCompOffCredits(tx, orgId, userId, new Date());
+
     const leaveTypeId = await this.findCompOffLeaveTypeId(tx, orgId);
     if (!leaveTypeId) {
       return;
@@ -5264,7 +5498,6 @@ export class LeavesService {
     }
 
     await this.expireGrantedCompOffCredits(tx, orgId, userId, new Date());
-    await this.expirePendingCompOffCredits(tx, orgId, userId, new Date());
     await this.expireStaleCompOffCredits(tx, orgId, userId, new Date());
   }
 
@@ -5332,7 +5565,7 @@ export class LeavesService {
         and(
           eq(compOffCreditsTable.orgId, orgId),
           eq(compOffCreditsTable.userId, userId),
-          eq(compOffCreditsTable.status, 'pending'),
+          inArray(compOffCreditsTable.status, ['pending', 'requested']),
           lt(compOffCreditsTable.expiresAt, referenceDate),
           isNull(compOffCreditsTable.leaveRequestId),
         )

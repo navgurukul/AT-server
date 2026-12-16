@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   pgTable,
   serial,
@@ -63,7 +64,12 @@ export const compOffStatusEnum = pgEnum("comp_off_status", [
   "availed",
   "partial_availed",
   "warning",
+  // The employee worked an off day and the manager has not answered yet.
+  "requested",
+  "rejected",
 ]);
+
+export type CompOffStatus = (typeof compOffStatusEnum.enumValues)[number];
 
 export const decisionEnum = pgEnum("decision", [
   "pending",
@@ -497,7 +503,11 @@ export const compOffCredits = pgTable("comp_off_credits", {
   availedHours: numeric("availed_hours", { precision: 5, scale: 2 })
     .notNull()
     .default("0"),
-});
+}, (table) => ({
+  oneRequestPerDay: uniqueIndex("uq_comp_off_request_per_day")
+    .on(table.userId, table.workDate)
+    .where(sql`status = 'requested'`),
+}));
 
 export const approvals = pgTable("approvals", {
   id: serial("id").primaryKey(),
