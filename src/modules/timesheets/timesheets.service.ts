@@ -3242,7 +3242,9 @@ export class TimesheetsService {
     return (
       earnLeaveCodes.has(code) ||
       name.includes('casual') ||
-      name.includes('wellness')
+      name.includes('wellness') ||
+      name.includes('privilege') ||
+      name.includes('intern leave')
     );
   }
 

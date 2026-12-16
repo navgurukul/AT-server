@@ -28,6 +28,7 @@ import {
   approvalsTable,
   bereavementLeaveRequestTable,
   compOffCreditsTable,
+  leaveBalanceClosingsTable,
   leaveBalancesTable,
   leavePoliciesTable,
   payableDaysTable,
@@ -52,6 +53,15 @@ import { ReviewLeaveRequestDto } from "./dto/review-leave-request.dto";
 import { GrantCompOffDto } from "./dto/grant-comp-off.dto";
 import { RevokeCompOffDto } from "./dto/revoke-comp-off.dto";
 import { UpdateAllocatedLeaveDto } from "./dto/update-allocated-leave.dto";
+import {
+  leavePolicyStart,
+  staffKindOf,
+} from "../../common/leave-policy/leave-policy-2027";
+import {
+  getCompOffDuration,
+  getCompOffExpiryAt,
+  getCompOffMinHours,
+} from "./rules/comp-off.rules";
 import { AuthenticatedUser } from "../../common/types/authenticated-user.interface";
 import { SalaryCycleUtil } from "src/common/utils/salary-cycle.util";
 import { checkAdminSelfAction } from '../../common/utils/self-action.utils';
@@ -135,9 +145,6 @@ const TIMESHEET_HALF_DAY_MIN_HOURS = 3;
 const TIMESHEET_FULL_DAY_MIN_HOURS = 6;
 const COMP_OFF_FULL_DAY_HOURS = HOURS_PER_WORKING_DAY;
 const COMP_OFF_HALF_DAY_HOURS = COMP_OFF_FULL_DAY_HOURS / 2;
-const COMP_OFF_LEGACY_EXPIRY_DAYS = 30;
-const COMP_OFF_EXPIRY_DAYS = 60;
-const COMP_OFF_60_DAYS_EFFECTIVE_DATE = "2026-11-01";
 const MAX_LEAVE_DOCUMENT_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_LEAVE_DOCUMENT_MIME_TYPES = new Set([
   "application/pdf",
@@ -155,6 +162,10 @@ type LeaveBalanceDelta = Partial<{
 
 interface LeaveBalanceSnapshot {
   id: number;
+  /** The balance of the year before Leave Policy 2027, kept in leave_balance_closings. */
+  closed?: boolean;
+  /** Set when the leave is given each time something happens. */
+  perEventHours?: number | null;
   balanceHours: number;
   pendingHours: number;
   bookedHours: number;
@@ -548,7 +559,12 @@ export class LeavesService {
         leaveTypesTable,
         eq(leaveBalancesTable.leaveTypeId, leaveTypesTable.id)
       )
-      .where(eq(leaveBalancesTable.userId, userId));
+      .where(
+        and(
+          eq(leaveBalancesTable.userId, userId),
+          eq(leaveTypesTable.isActive, true)
+        )
+      );
 
     const balances = rows.map((row) => ({
       id: row.id,
@@ -562,7 +578,13 @@ export class LeavesService {
     }));
 
     // Calculate dynamic summary values from leave_balances
-    const earnLeaveCodes = new Set(["CL", "WL", COMP_OFF_LEAVE_CODE]);
+    const earnLeaveCodes = new Set([
+      "PL",
+      "INTERN",
+      "CL",
+      "WL",
+      COMP_OFF_LEAVE_CODE,
+    ]);
 
     let sumBalanceHours = 0;
     let sumAllocatedHours = 0;
@@ -733,7 +755,9 @@ export class LeavesService {
         maxPerRequestHours: leaveTypesTable.maxPerRequestHours,
       })
       .from(leaveTypesTable)
-      .where(eq(leaveTypesTable.orgId, orgId));
+      .where(
+        and(eq(leaveTypesTable.orgId, orgId), eq(leaveTypesTable.isActive, true))
+      );
 
     return types;
   }
@@ -1098,7 +1122,8 @@ export class LeavesService {
         .where(
           and(
             eq(leaveTypesTable.id, payload.leaveTypeId),
-            eq(leaveTypesTable.orgId, orgId)
+            eq(leaveTypesTable.orgId, orgId),
+            eq(leaveTypesTable.isActive, true)
           )
         )
         .limit(1);
@@ -1354,7 +1379,8 @@ export class LeavesService {
         balanceSnapshot = await this.fetchLeaveBalanceSnapshot(
           tx,
           userId,
-          payload.leaveTypeId
+          payload.leaveTypeId,
+          startDate
         );
 
         if (balanceSnapshot.balanceHours < requestedHours) {
@@ -1736,6 +1762,7 @@ export class LeavesService {
           paid: leaveTypesTable.paid,
           code: leaveTypesTable.code,
           name: leaveTypesTable.name,
+          isActive: leaveTypesTable.isActive,
         })
         .from(leaveTypesTable)
         .where(
@@ -1746,7 +1773,13 @@ export class LeavesService {
         )
         .limit(1);
 
-      if (!targetLeaveType) {
+      // A request already on a switched-off type can still be corrected, but
+      // none can be moved onto one.
+      if (
+        !targetLeaveType ||
+        (!targetLeaveType.isActive &&
+          targetLeaveType.id !== existingRequest.leaveTypeId)
+      ) {
         throw new NotFoundException("Leave type not found for this organisation");
       }
 
@@ -1923,12 +1956,12 @@ export class LeavesService {
           await this.adjustLeaveBalance(tx, existingRequest.userId, previousLeaveTypeId, {
             balanceHours: previousHours,
             pendingHours: -previousHours,
-          });
+          }, existingRequest.startDate);
         } else {
           await this.adjustLeaveBalance(tx, existingRequest.userId, previousLeaveTypeId, {
             balanceHours: previousHours,
             bookedHours: -previousHours,
-          });
+          }, existingRequest.startDate);
         }
       }
 
@@ -1942,7 +1975,8 @@ export class LeavesService {
         const nextSnapshot = await this.fetchLeaveBalanceSnapshot(
           tx,
           existingRequest.userId,
-          payload.leaveTypeId
+          payload.leaveTypeId,
+          startDate
         );
 
         if (nextSnapshot.balanceHours < requestedHours) {
@@ -2115,13 +2149,18 @@ export class LeavesService {
         throw new ForbiddenException("You can only delete your own leave requests");
       }
 
-      const isCasualLeave =
+      // Privilege and intern leave take the place of casual leave from 2027.
+      const canBeDeleted =
         existingRequest.leaveTypeCode === "casual" ||
         existingRequest.leaveTypeCode === "casual_leave" ||
+        existingRequest.leaveTypeCode === "PL" ||
+        existingRequest.leaveTypeCode === "INTERN" ||
         (existingRequest.leaveTypeName?.toLowerCase().includes("casual") ?? false);
 
-      if (!isCasualLeave) {
-        throw new BadRequestException("Only casual leave requests can be deleted");
+      if (!canBeDeleted) {
+        throw new BadRequestException(
+          "Only casual, privilege and intern leave requests can be deleted"
+        );
       }
 
       if (existingRequest.state !== "pending") {
@@ -2130,7 +2169,7 @@ export class LeavesService {
         );
       }
 
-      // 7 AM IST deadline logic based on createdAt for casual leave
+      // 7 AM IST deadline logic based on createdAt
       const createdAt = existingRequest.createdAt ? new Date(existingRequest.createdAt) : new Date();
       const today = this.normalizeDateUTC(now);
       const normalizedCreatedAt = this.normalizeDateUTC(createdAt);
@@ -2139,14 +2178,14 @@ export class LeavesService {
       const daysDifference = (today.getTime() - normalizedCreatedAt.getTime()) / (24 * 60 * 60 * 1000);
       
       if (daysDifference > 1) {
-         throw new BadRequestException("You can only delete casual leave requests until 7 AM next day");
+         throw new BadRequestException("You can only delete leave requests until 7 AM next day");
       }
 
       if (daysDifference === 1) {
         // If it was created yesterday, it is editable only before 7:00 AM IST today
         const nowInIST = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
         if (nowInIST.getHours() >= 7) {
-          throw new BadRequestException("You can only delete casual leave requests until 7 AM next day");
+          throw new BadRequestException("You can only delete leave requests until 7 AM next day");
         }
       }
 
@@ -2172,7 +2211,8 @@ export class LeavesService {
           {
             pendingHours: -pendingHours,
             balanceHours: pendingHours,
-          }
+          },
+          existingRequest.startDate
         );
       }
 
@@ -2334,7 +2374,8 @@ export class LeavesService {
           {
             bookedHours: -approvedHours,
             balanceHours: approvedHours,
-          }
+          },
+          existingRequest.startDate
         );
       }
 
@@ -2451,7 +2492,12 @@ export class LeavesService {
       const [leaveType] = await tx
         .select({ id: leaveTypesTable.id, orgId: leaveTypesTable.orgId })
         .from(leaveTypesTable)
-        .where(eq(leaveTypesTable.id, payload.leaveTypeId))
+        .where(
+          and(
+            eq(leaveTypesTable.id, payload.leaveTypeId),
+            eq(leaveTypesTable.isActive, true)
+          )
+        )
         .limit(1);
 
       if (!leaveType || Number(leaveType.orgId) !== actor.orgId) {
@@ -2487,6 +2533,8 @@ export class LeavesService {
         id: snapshot.id,
         allocatedHours: nextAllocatedHours,
         balanceHours: recalculatedBalanceHours,
+        // What is left now is what they get each time.
+        perEventHours: snapshot.perEventHours ? recalculatedBalanceHours : null,
         pendingHours: snapshot.pendingHours,
         bookedHours: snapshot.bookedHours,
       };
@@ -2498,6 +2546,9 @@ export class LeavesService {
           pendingHours: this.formatHours(nextSnapshot.pendingHours),
           bookedHours: this.formatHours(nextSnapshot.bookedHours),
           allocatedHours: this.formatHours(nextSnapshot.allocatedHours),
+          perEventHours: nextSnapshot.perEventHours
+            ? this.formatHours(nextSnapshot.perEventHours)
+            : null,
           updatedAt: new Date(),
         })
         .where(eq(leaveBalancesTable.id, snapshot.id));
@@ -2566,6 +2617,7 @@ export class LeavesService {
           id: usersTable.id,
           orgId: usersTable.orgId,
           managerId: usersTable.managerId,
+          employmentType: usersTable.employmentType,
         })
         .from(usersTable)
         .where(eq(usersTable.id, payload.userId))
@@ -2573,6 +2625,12 @@ export class LeavesService {
 
       if (!targetUser || targetUser.orgId !== actor.orgId) {
         throw new NotFoundException("User not found in this organisation");
+      }
+
+      if (!this.canEarnCompOff(targetUser.employmentType, workDate)) {
+        throw new BadRequestException(
+          "Consultants don't earn comp-off under the 2027 leave policy"
+        );
       }
 
       const directManagerId =
@@ -2649,7 +2707,10 @@ export class LeavesService {
           : 0;
 
       if (timesheet && timesheetHours > 0) {
-        const eligibility = this.calculateCompOffEligibility(timesheetHours);
+        const eligibility = this.calculateCompOffEligibility(
+          workDate,
+          timesheetHours,
+        );
         if (eligibility.durationType) {
           const [{ creditedSoFar }] = await tx
             .select({
@@ -2676,7 +2737,7 @@ export class LeavesService {
         }
       }
 
-      const expiresAt = this.calculateCompOffExpiryAt(workDate);
+      const expiresAt = getCompOffExpiryAt(workDate);
 
       // Create comp-off request in pending state. Balance will be updated only after timesheet is filled.
       const [workRequest] = await tx
@@ -2761,8 +2822,8 @@ export class LeavesService {
           compOff: {
             granted: false,
             reason:
-              timesheetHours < 3
-                ? `Timesheet has ${timesheetHours} hours which is below the minimum 3 hours required for comp off.`
+              timesheetHours < getCompOffMinHours(workDate)
+                ? `Timesheet has ${timesheetHours} hours which is below the minimum ${getCompOffMinHours(workDate)} hours required for comp off.`
                 : "Comp-off request is pending and will be granted once validation is complete.",
           },
         };
@@ -3434,31 +3495,33 @@ export class LeavesService {
   }
 
 
+  private canEarnCompOff(
+    employmentType: string | null,
+    workDate: Date | string,
+  ): boolean {
+    const day = this.formatDateKey(this.normalizeDateUTC(new Date(workDate)));
+    return day < leavePolicyStart() || staffKindOf(employmentType) !== "consultant";
+  }
+
   /**
-   * Calculate comp off eligibility based on timesheet hours
+   * Calculate comp off eligibility from the day worked and its timesheet hours
    * Returns the duration type and credited hours
    */
-  private calculateCompOffEligibility(timesheetHours: number): {
+  private calculateCompOffEligibility(
+    workDate: Date | string,
+    timesheetHours: number,
+  ): {
     durationType: "half_day" | "full_day" | null;
     creditedHours: number;
   } {
-    if (timesheetHours < 3) {
-      return {
-        durationType: null,
-        creditedHours: 0,
-      };
-    } else if (timesheetHours >= 3 && timesheetHours < 6) {
-      return {
-        durationType: "half_day",
-        creditedHours: COMP_OFF_HALF_DAY_HOURS,
-      };
-    } else {
-      // timesheetHours >= 6
-      return {
-        durationType: "full_day",
-        creditedHours: COMP_OFF_FULL_DAY_HOURS,
-      };
+    const durationType = getCompOffDuration(workDate, timesheetHours);
+    if (durationType === "full_day") {
+      return { durationType, creditedHours: COMP_OFF_FULL_DAY_HOURS };
     }
+    if (durationType === "half_day") {
+      return { durationType, creditedHours: COMP_OFF_HALF_DAY_HOURS };
+    }
+    return { durationType: null, creditedHours: 0 };
   }
 
   /**
@@ -3482,12 +3545,18 @@ export class LeavesService {
         durationType: compOffCreditsTable.durationType,
         status: compOffCreditsTable.status,
         expiresAt: compOffCreditsTable.expiresAt,
+        employmentType: usersTable.employmentType,
       })
       .from(compOffCreditsTable)
+      .innerJoin(usersTable, eq(usersTable.id, compOffCreditsTable.userId))
       .where(eq(compOffCreditsTable.id, requestId))
       .limit(1);
 
     if (!request || request.status !== "pending") {
+      return false;
+    }
+
+    if (!this.canEarnCompOff(request.employmentType, request.workDate)) {
       return false;
     }
 
@@ -3498,7 +3567,10 @@ export class LeavesService {
     }
 
     // Calculate comp off eligibility based on timesheet hours
-    const eligibility = this.calculateCompOffEligibility(timesheetHours);
+    const eligibility = this.calculateCompOffEligibility(
+      request.workDate,
+      timesheetHours,
+    );
 
     if (!eligibility.durationType) {
       // Not enough hours to grant comp off
@@ -3554,7 +3626,7 @@ export class LeavesService {
     });
 
     const now = new Date();
-    const grantExpiresAt = this.calculateCompOffExpiryAt(
+    const grantExpiresAt = getCompOffExpiryAt(
       request.workDate as unknown as string | Date
     );
 
@@ -3625,7 +3697,10 @@ export class LeavesService {
     return db.transaction(async (tx) => {
       await this.expireStalePendingCompOffRequests(tx, orgId, userId, new Date());
 
-      const eligibility = this.calculateCompOffEligibility(timesheetHours);
+      const eligibility = this.calculateCompOffEligibility(
+        workDate,
+        timesheetHours,
+      );
       const eligibilityHours = Number(eligibility.creditedHours ?? 0);
 
       // If timesheet hours are insufficient, revert any granted comp-off for this date.
@@ -3962,7 +4037,7 @@ export class LeavesService {
           await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
             pendingHours: -requestedHours,
             bookedHours: requestedHours,
-          });
+          }, request.startDate);
         } else if (previousState === "pending") {
           if (request.leaveTypeCode === COMP_OFF_LEAVE_CODE) {
             await this.clearCompOffCreditLinks(tx, request.id);
@@ -3971,12 +4046,12 @@ export class LeavesService {
           await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
             pendingHours: -requestedHours,
             balanceHours: requestedHours,
-          });
+          }, request.startDate);
         } else if (previousState === "approved") {
           await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
             bookedHours: -requestedHours,
             balanceHours: requestedHours,
-          });
+          }, request.startDate);
         }
       }
 
@@ -4266,7 +4341,7 @@ export class LeavesService {
             await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
               pendingHours: -hours,
               bookedHours: hours,
-            });
+            }, request.startDate);
           } else if (request.state === "pending") {
             if (request.leaveTypeCode === COMP_OFF_LEAVE_CODE) {
               await this.clearCompOffCreditLinks(tx, request.id);
@@ -4274,12 +4349,12 @@ export class LeavesService {
             await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
               pendingHours: -hours,
               balanceHours: hours,
-            });
+            }, request.startDate);
           } else if (request.state === "approved") {
             await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
               bookedHours: -hours,
               balanceHours: hours,
-            });
+            }, request.startDate);
           }
         }
 
@@ -4372,7 +4447,15 @@ export class LeavesService {
 
   private isPrivilegedLeaveType(code?: string | null, name?: string | null): boolean {
     const value = `${(code ?? '')} ${(name ?? '')}`.toLowerCase();
-    const privileged = ['maternity', 'parental', 'miscarriage', 'srs', 'adoption'];
+    const privileged = [
+      'maternity',
+      'parental',
+      'miscarriage',
+      'srs',
+      'adoption',
+      'tubectomy',
+      'commissioning',
+    ];
     return privileged.some((p) => value.includes(p));
   }
 
@@ -5340,22 +5423,6 @@ export class LeavesService {
     return normalizedCreditExpiryDate >= leaveDate;
   }
 
-  private getCompOffExpiryDays(workDate: Date | string): number {
-    const normalizedWorkDate = this.normalizeDateUTC(new Date(workDate));
-    const workDateKey = this.formatDateKey(normalizedWorkDate);
-    return workDateKey < COMP_OFF_60_DAYS_EFFECTIVE_DATE
-      ? COMP_OFF_LEGACY_EXPIRY_DAYS
-      : COMP_OFF_EXPIRY_DAYS;
-  }
-
-  private calculateCompOffExpiryAt(workDate: Date | string): Date {
-    const expiry = this.normalizeDateUTC(new Date(workDate));
-    const expiryDays = this.getCompOffExpiryDays(workDate);
-    expiry.setUTCDate(expiry.getUTCDate() + expiryDays);
-    expiry.setUTCHours(23, 59, 59, 999);
-    return expiry;
-  }
-
   private formatDateKey(date: Date): string {
     return date.toISOString().slice(0, 10);
   }
@@ -5700,8 +5767,21 @@ export class LeavesService {
     this.ensureNonNegative(bookedHours, "booked");
     this.ensureNonNegative(allocatedHours, "allocated");
 
+    if (snapshot.perEventHours) {
+      // The full amount is there again for the next time.
+      return {
+        ...snapshot,
+        balanceHours: snapshot.perEventHours,
+        pendingHours,
+        bookedHours,
+        allocatedHours: this.normalizeHours(
+          snapshot.perEventHours + pendingHours + bookedHours
+        ),
+      };
+    }
+
     return {
-      id: snapshot.id,
+      ...snapshot,
       balanceHours,
       pendingHours,
       bookedHours,
@@ -5709,11 +5789,40 @@ export class LeavesService {
     };
   }
 
+  /**
+   * The balance a leave counts against. Pass the first day of the leave: days from before Leave
+   * Policy 2027 started count against the balance of that year.
+   */
   private async fetchLeaveBalanceSnapshot(
     tx: DatabaseService["connection"],
     userId: number,
-    leaveTypeId: number
+    leaveTypeId: number,
+    leaveStart?: Date
   ): Promise<LeaveBalanceSnapshot> {
+    if (leaveStart && this.formatDateKey(leaveStart) < leavePolicyStart()) {
+      const [closing] = await tx
+        .select()
+        .from(leaveBalanceClosingsTable)
+        .where(
+          and(
+            eq(leaveBalanceClosingsTable.userId, userId),
+            eq(leaveBalanceClosingsTable.leaveTypeId, leaveTypeId)
+          )
+        )
+        .limit(1);
+
+      if (closing) {
+        return {
+          id: closing.id,
+          closed: true,
+          balanceHours: Number(closing.balanceHours),
+          pendingHours: Number(closing.pendingHours),
+          bookedHours: Number(closing.bookedHours),
+          allocatedHours: Number(closing.allocatedHours),
+        };
+      }
+    }
+
     const [row] = await tx
       .select({
         id: leaveBalancesTable.id,
@@ -5721,6 +5830,7 @@ export class LeavesService {
         pendingHours: leaveBalancesTable.pendingHours,
         bookedHours: leaveBalancesTable.bookedHours,
         allocatedHours: leaveBalancesTable.allocatedHours,
+        perEventHours: leaveBalancesTable.perEventHours,
       })
       .from(leaveBalancesTable)
       .where(
@@ -5744,6 +5854,7 @@ export class LeavesService {
       pendingHours: Number(row.pendingHours ?? 0),
       bookedHours: Number(row.bookedHours ?? 0),
       allocatedHours: Number(row.allocatedHours ?? 0),
+      perEventHours: row.perEventHours ? Number(row.perEventHours) : null,
     };
   }
 
@@ -5753,17 +5864,25 @@ export class LeavesService {
     deltas: LeaveBalanceDelta
   ): Promise<LeaveBalanceSnapshot> {
     const next = this.applyDeltas(snapshot, deltas);
+    const values = {
+      balanceHours: this.formatHours(next.balanceHours),
+      pendingHours: this.formatHours(next.pendingHours),
+      bookedHours: this.formatHours(next.bookedHours),
+      allocatedHours: this.formatHours(next.allocatedHours),
+      updatedAt: new Date(),
+    };
 
-    await tx
-      .update(leaveBalancesTable)
-      .set({
-        balanceHours: this.formatHours(next.balanceHours),
-        pendingHours: this.formatHours(next.pendingHours),
-        bookedHours: this.formatHours(next.bookedHours),
-        allocatedHours: this.formatHours(next.allocatedHours),
-        updatedAt: new Date(),
-      })
-      .where(eq(leaveBalancesTable.id, snapshot.id));
+    if (snapshot.closed) {
+      await tx
+        .update(leaveBalanceClosingsTable)
+        .set(values)
+        .where(eq(leaveBalanceClosingsTable.id, snapshot.id));
+    } else {
+      await tx
+        .update(leaveBalancesTable)
+        .set(values)
+        .where(eq(leaveBalancesTable.id, snapshot.id));
+    }
 
     return next;
   }
@@ -5772,12 +5891,14 @@ export class LeavesService {
     tx: DatabaseService["connection"],
     userId: number,
     leaveTypeId: number,
-    deltas: LeaveBalanceDelta
+    deltas: LeaveBalanceDelta,
+    leaveStart?: Date
   ): Promise<LeaveBalanceSnapshot> {
     const snapshot = await this.fetchLeaveBalanceSnapshot(
       tx,
       userId,
-      leaveTypeId
+      leaveTypeId,
+      leaveStart
     );
     return this.updateLeaveBalanceFromSnapshot(tx, snapshot, deltas);
   }
@@ -6016,12 +6137,12 @@ export class LeavesService {
               await this.adjustLeaveBalance(tx, leave.userId, leave.leaveTypeId, {
                 pendingHours: -requestedHours,
                 balanceHours: requestedHours,
-              });
+              }, leave.startDate);
             } else if (previousState === 'approved') {
               await this.adjustLeaveBalance(tx, leave.userId, leave.leaveTypeId, {
                 bookedHours: -requestedHours,
                 balanceHours: requestedHours,
-              });
+              }, leave.startDate);
             }
           }
 
@@ -6119,6 +6240,9 @@ export class LeavesService {
       combined.includes("maternity") ||
       combined.includes("parental") ||
       combined.includes("adoption") ||
+      combined.includes("miscarriage") ||
+      combined.includes("tubectomy") ||
+      combined.includes("commissioning") ||
       combined.includes("srs")
     );
   }

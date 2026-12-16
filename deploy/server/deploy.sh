@@ -111,6 +111,14 @@ if run "$NAME" "$HOST_PORT:3000" unless-stopped && healthy "$HOST_PORT"; then
   docker images --format '{{.CreatedAt}}|{{.Repository}}:{{.Tag}}' stub-api \
     | grep '|stub-api:dev-' | sort -r | tail -n +4 | cut -d'|' -f2 \
     | xargs -r docker rmi >/dev/null 2>&1 || true
+
+  # Dev runs no nightly jobs, so the leave policy job runs here. What it did is not printed:
+  # this output ends up in GitHub's public logs.
+  if docker exec "$NAME" test -f dist/cli/leave-policy.js; then
+    echo "==> Running the leave policy job"
+    docker exec "$NAME" node dist/cli/leave-policy.js --apply >/dev/null \
+      || { echo "!! The leave policy job failed. Dev is up, but leave balances were not updated." >&2; exit 1; }
+  fi
   exit 0
 fi
 
