@@ -3,7 +3,6 @@ import { ConfigService } from "@nestjs/config";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { and, asc, desc, eq } from "drizzle-orm";
 
-import { cronEnabled, outboundEnabled } from "../../common/utils/runtime-switches.util";
 import { DatabaseService } from "../../database/database.service";
 import { notificationsTable, projectsTable, usersTable } from "../../db/schema";
 
@@ -34,7 +33,6 @@ export class NotifyService {
     timeZone: 'Asia/Kolkata',
   })
   async handleDailyLeaveNotificationQueue() {
-    if (!cronEnabled()) return;
     this.logger.log('Running daily leave notification queue at 8:30 AM IST');
     try {
       if (!this.leavesService) {
@@ -53,7 +51,6 @@ export class NotifyService {
     timeZone: 'Asia/Kolkata',
   })
   async handleDailyNotificationDispatch() {
-    if (!cronEnabled()) return;
     this.logger.log('Running daily notification dispatch at 9:00 AM IST');
     try {
       const slackResult = await this.dispatchPendingSlack();
@@ -816,11 +813,6 @@ export class NotifyService {
   }
 
   public async sendSlackMessage(token: string, channelId: string, text: string): Promise<boolean> {
-    if (!outboundEnabled()) {
-      // Reported as delivered so the queue does not keep retrying it.
-      this.logger.log(`OUTBOUND_ENABLED=false: Slack message to ${channelId} not sent.`);
-      return true;
-    }
     try {
       const resp = await fetch("https://slack.com/api/chat.postMessage", {
         method: "POST",
@@ -1054,11 +1046,6 @@ export class NotifyService {
   }
 
   public async sendDiscordMessage(webhookUrl: string, text: string): Promise<boolean> {
-    if (!outboundEnabled()) {
-      // Reported as delivered so the queue does not keep retrying it.
-      this.logger.log("OUTBOUND_ENABLED=false: Discord message not sent.");
-      return true;
-    }
     try {
       const resp = await fetch(webhookUrl, {
         method: "POST",

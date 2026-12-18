@@ -334,8 +334,6 @@ export const leaveTypes = pgTable("leave_types", {
     precision: 6,
     scale: 2,
   }),
-  // A switched-off type is hidden from staff and can't be requested or allocated.
-  isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("createdAt", { withTimezone: true }),
 });
 
@@ -384,42 +382,12 @@ export const leaveBalances = pgTable("leave_balances", {
   allocatedHours: numeric("allocated_hours", { precision: 6, scale: 2 })
     .notNull()
     .default("0"),
-  // Leave given each time something happens goes back to this after every request.
-  perEventHours: numeric("per_event_hours", { precision: 6, scale: 2 }),
   asOfDate: date("as_of_date").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
   legacyCreatedAt: timestamp("createdAt", { withTimezone: true }),
   legacyUpdatedAt: timestamp("updatedAt", { withTimezone: true }),
 });
-
-/** Balances on the day Leave Policy 2027 started: the record of the year before it. */
-export const leaveBalanceClosings = pgTable(
-  "leave_balance_closings",
-  {
-    id: serial("id").primaryKey(),
-    userId: integer("user_id")
-      .notNull()
-      .references(() => users.id),
-    leaveTypeId: integer("leave_type_id")
-      .notNull()
-      .references(() => leaveTypes.id),
-    closedOn: date("closed_on").notNull(),
-    balanceHours: numeric("balance_hours", { precision: 6, scale: 2 }).notNull(),
-    pendingHours: numeric("pending_hours", { precision: 6, scale: 2 }).notNull(),
-    bookedHours: numeric("booked_hours", { precision: 6, scale: 2 }).notNull(),
-    allocatedHours: numeric("allocated_hours", { precision: 6, scale: 2 }).notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => ({
-    uniqClosing: uniqueIndex("uq_leave_balance_closing").on(
-      table.userId,
-      table.leaveTypeId
-    ),
-  })
-);
-
-export const leaveBalanceClosingsTable = leaveBalanceClosings;
 
 export const leaveRequests = pgTable("leave_requests", {
   id: serial("id").primaryKey(),
@@ -804,7 +772,6 @@ export const schema = {
   leaveTypes,
   leavePolicies,
   leaveBalances,
-  leaveBalanceClosings,
   leaveRequests,
   bereavementLeaveRequest,
   compOffCredits,

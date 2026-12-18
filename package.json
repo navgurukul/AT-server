@@ -10,10 +10,8 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main.js",
-    "test": "node --require ts-node/register --test $(find src -name '*.spec.ts')",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
-    "drizzle:baseline": "node scripts/baseline-drizzle.mjs",
-    "db:apply": "node scripts/apply-sql.mjs"
+    "drizzle:baseline": "node scripts/baseline-drizzle.mjs"
   },
   "dependencies": {
     "@nestjs/common": "^10.3.10",

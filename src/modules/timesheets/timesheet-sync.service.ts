@@ -2,7 +2,6 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { and, eq, sql } from 'drizzle-orm';
 
-import { cronEnabled } from '../../common/utils/runtime-switches.util';
 import { DatabaseService } from '../../database/database.service';
 import { GoogleSheetService } from './google-sheet.service';
 import {
@@ -279,7 +278,6 @@ export class TimesheetSyncService {
     timeZone: 'Asia/Kolkata',
   })
   async runDailyRecoveryCron() {
-    if (!cronEnabled()) return;
     this.logger.log('Starting Timesheet Google Sheets Daily Recovery Cron...');
     const db = this.database.connection;
 

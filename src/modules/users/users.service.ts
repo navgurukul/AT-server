@@ -5,7 +5,6 @@ import { createHash } from 'crypto';
 import { and, asc, count, desc, eq, gte, ilike, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 
 import { AuthenticatedUser } from '../../common/types/authenticated-user.interface';
-import { cronEnabled } from '../../common/utils/runtime-switches.util';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
 import { TimesheetsService } from '../timesheets/timesheets.service';
@@ -1327,7 +1326,6 @@ await this.timesheetsService.recalculatePayableDaysForSpecificCycles(
     name: 'users-google-sheet-sync',
   })
   async syncUsersFromSheetCron() {
-    if (!cronEnabled()) return;
     await this.syncUsersFromSheet();
   }
 
@@ -1335,7 +1333,6 @@ await this.timesheetsService.recalculatePayableDaysForSpecificCycles(
     name: 'users-manager-roles-sync',
   })
   async syncManagerRolesCron() {
-    if (!cronEnabled()) return;
     await this.ensureReportingManagersHaveManagerRole();
   }
 

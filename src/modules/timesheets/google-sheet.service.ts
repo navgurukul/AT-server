@@ -3,8 +3,6 @@ import { ConfigService } from '@nestjs/config';
 // Only the Sheets part: importing all of 'googleapis' makes the build need about 2 GB of memory.
 import { auth, sheets } from 'googleapis/build/src/apis/sheets';
 
-import { outboundEnabled } from '../../common/utils/runtime-switches.util';
-
 @Injectable()
 export class GoogleSheetService implements OnModuleInit {
   private readonly logger = new Logger(GoogleSheetService.name);
@@ -16,10 +14,6 @@ export class GoogleSheetService implements OnModuleInit {
   constructor(private readonly configService: ConfigService) {}
 
   async onModuleInit() {
-    // Without outbound writes the sheet is never used, so its settings are not needed.
-    if (!outboundEnabled()) {
-      return;
-    }
     await this.initialize();
   }
 
@@ -85,10 +79,6 @@ export class GoogleSheetService implements OnModuleInit {
   }
 
   async appendRow(values: any[]): Promise<void> {
-    if (!outboundEnabled()) {
-      this.logger.log('OUTBOUND_ENABLED=false: Google Sheet row not appended.');
-      return;
-    }
     if (!this.sheetsClient) {
       this.logger.warn('Google Sheets client not initialized.');
       return;
@@ -110,10 +100,6 @@ export class GoogleSheetService implements OnModuleInit {
   }
 
   async updateRow(rowIndex: number, values: any[]): Promise<void> {
-    if (!outboundEnabled()) {
-      this.logger.log('OUTBOUND_ENABLED=false: Google Sheet row not updated.');
-      return;
-    }
     if (!this.sheetsClient) {
       this.logger.warn('Google Sheets client not initialized.');
       return;
@@ -161,10 +147,6 @@ export class GoogleSheetService implements OnModuleInit {
   }
 
   async deleteRow(rowIndex: number): Promise<void> {
-    if (!outboundEnabled()) {
-      this.logger.log('OUTBOUND_ENABLED=false: Google Sheet row not deleted.');
-      return;
-    }
     if (!this.sheetsClient) {
       this.logger.warn('Google Sheets client not initialized.');
       return;

@@ -15,12 +15,3 @@ tmp
 pnpm-lock.yaml
 yarn.lock
 npm-debug.log*
-
-# Settings and secrets never go into an image
-.env
-.env.*
-!.env.example
-
-# Deployment tooling is not part of the app image
-deploy
-.github
