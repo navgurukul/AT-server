@@ -3,7 +3,6 @@ import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, lte, gte, sql, or, isNull, ne } from 'drizzle-orm';
 
-import { cronEnabled } from '../../common/utils/runtime-switches.util';
 import { DatabaseService } from '../../database/database.service';
 import { CalendarService } from '../calendar/calendar.service';
 import { NotifyService } from './notify.service';
@@ -27,7 +26,6 @@ export class TrackerReminderService {
 
   @Cron('0 21 * * *', { timeZone: 'Asia/Kolkata' })  
   async handleDailyReminder() {
-    if (!cronEnabled()) return;
     try {
       const now = new Date();
       // Get today's date in IST format YYYY-MM-DD

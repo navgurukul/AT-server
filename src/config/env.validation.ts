@@ -12,9 +12,4 @@ export const envValidationSchema = Joi.object({
   JWT_REFRESH_SECRET: Joi.string().required(),
   JWT_ACCESS_EXPIRES_IN: Joi.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: Joi.string().default('7d'),
-  // Set both to false everywhere except production (see common/utils/runtime-switches.util.ts).
-  CRON_ENABLED: Joi.boolean().truthy('1', 'yes', 'on').falsy('0', 'no', 'off').default(true),
-  OUTBOUND_ENABLED: Joi.boolean().truthy('1', 'yes', 'on').falsy('0', 'no', 'off').default(true),
-  // Dev only: starts the 2027 leave rules earlier, to try them. Unset means 1 January 2027.
-  LEAVE_POLICY_2027_FROM: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).allow('').optional(),
 });

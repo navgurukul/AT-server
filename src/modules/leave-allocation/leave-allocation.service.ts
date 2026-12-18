@@ -10,19 +10,13 @@ import {
   leaveAllocationLogsTable,
 } from '../../db/schema';
 import { getYYYYMMDD } from '../../common/utils/access-control.util';
-import { isLeavePolicyOn } from '../../common/leave-policy/leave-policy-2027';
-import { cronEnabled } from '../../common/utils/runtime-switches.util';
-import { LeavePolicyService } from './leave-policy.service';
 
 @Injectable()
 export class LeaveAllocationService {
   private readonly logger = new Logger(LeaveAllocationService.name);
   private readonly STANDARD_WORKDAY_HOURS = 8;
 
-  constructor(
-    private readonly databaseService: DatabaseService,
-    private readonly leavePolicyService: LeavePolicyService,
-  ) {}
+  constructor(private readonly databaseService: DatabaseService) {}
 
   /**
    * Check whether a user's Date of Joining (DOJ) is less than one month ago.
@@ -122,12 +116,7 @@ export class LeaveAllocationService {
     const leaveTypes = await db
       .select({ id: leaveTypesTable.id })
       .from(leaveTypesTable)
-      .where(
-        and(
-          eq(leaveTypesTable.orgId, user.orgId),
-          eq(leaveTypesTable.isActive, true),
-        ),
-      );
+      .where(eq(leaveTypesTable.orgId, user.orgId));
 
     if (leaveTypes.length === 0) {
       this.logger.warn(
@@ -204,11 +193,6 @@ export class LeaveAllocationService {
   }
 
   async initialize(userId: number) {
-    // The rules below are the ones from before Leave Policy 2027.
-    if (isLeavePolicyOn()) {
-      return this.leavePolicyService.runForUser(userId);
-    }
-
     const db = this.databaseService.connection;
 
     // Step 1: Load User
@@ -446,7 +430,6 @@ export class LeaveAllocationService {
     timeZone: 'Asia/Kolkata',
   })
   async runDay91AllocationCron() {
-    if (!cronEnabled() || isLeavePolicyOn()) return;
     this.logger.log('Starting daily DAY_91 leave allocation cron job...');
     try {
       const db = this.databaseService.connection;
