@@ -91,25 +91,59 @@ const CREATE_LEAVE_MULTIPART_SCHEMA_ADMIN = {
   },
 };
 
+/** Leave year from `?year=` or the year of `?date=YYYY-MM-DD`; undefined means "current year". */
+function parseLeaveYear(year?: string, date?: string): number | undefined {
+  if (year !== undefined && year !== "") {
+    if (!/^\d{4}$/.test(year)) {
+      throw new BadRequestException("year must be a 4-digit year");
+    }
+    return Number(year);
+  }
+  if (date !== undefined && date !== "") {
+    if (!/^\d{4}-\d{2}-\d{2}/.test(date)) {
+      throw new BadRequestException("date must be YYYY-MM-DD");
+    }
+    return Number(date.slice(0, 4));
+  }
+  return undefined;
+}
+
 @ApiTags("leaves")
 @Controller("leaves")
 export class LeavesController {
   constructor(private readonly leavesService: LeavesService) {}
 
   @Get("balances")
+  @ApiQuery({ name: "year", required: false, description: "Leave year (default: current year)" })
+  @ApiQuery({ name: "date", required: false, description: "YYYY-MM-DD; balances for this date's leave year" })
   @Permissions("leave:view:self")
-  getBalances(@CurrentUser() user: AuthenticatedUser | undefined) {
+  getBalances(
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query("year") year?: string,
+    @Query("date") date?: string
+  ) {
     if (!user) {
       return null;
     }
-    return this.leavesService.listBalances(user.id);
+    return this.leavesService.listBalances(user.id, parseLeaveYear(year, date));
+  }
+
+  @Get("leave-year")
+  @Permissions("leave:view:self")
+  getLeaveYear(@CurrentUser() user: AuthenticatedUser | undefined) {
+    if (!user) {
+      return null;
+    }
+    return this.leavesService.getLeaveYearInfo(user.orgId);
   }
 
   @Get("balances/employee")
   @Permissions("leave:view:team")
   getEmployeeBalancesByEmail(
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Query("email") email?: string
+    @Query("email") email?: string,
+    @Query("year") year?: string,
+    @Query("date") date?: string
   ) {
     if (!user) {
       return null;
@@ -119,7 +153,11 @@ export class LeavesController {
       throw new BadRequestException("email is required");
     }
 
-    return this.leavesService.listBalancesForActorByEmail(user, email);
+    return this.leavesService.listBalancesForActorByEmail(
+      user,
+      email,
+      parseLeaveYear(year, date)
+    );
   }
 
   @Get("requests")
@@ -145,12 +183,18 @@ export class LeavesController {
   }
 
   @Get("types")
+  @ApiQuery({ name: "year", required: false, description: "Leave year (default: current year)" })
+  @ApiQuery({ name: "date", required: false, description: "YYYY-MM-DD; types available for this date's leave year" })
   @Permissions("leave:view:self")
-  listLeaveTypes(@CurrentUser() user: AuthenticatedUser | undefined) {
+  listLeaveTypes(
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query("year") year?: string,
+    @Query("date") date?: string
+  ) {
     if (!user) {
       return null;
     }
-    return this.leavesService.listLeaveTypes(user.orgId);
+    return this.leavesService.listLeaveTypes(user.orgId, parseLeaveYear(year, date));
   }
 
   @Post("requests")

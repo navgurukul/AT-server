@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { and, eq, inArray, gte, lte } from 'drizzle-orm';
+import { and, eq, inArray, gte, lte, isNull, isNotNull, or, sql } from 'drizzle-orm';
 import { DatabaseService } from '../../database/database.service';
 import {
   usersTable,
@@ -8,8 +8,26 @@ import {
   leavePoliciesTable,
   leaveBalancesTable,
   leaveAllocationLogsTable,
+  leaveYearRunsTable,
 } from '../../db/schema';
 import { getYYYYMMDD } from '../../common/utils/access-control.util';
+import { currentIstYear, proRataDays, yearOf } from '../leaves/leave-year.rules';
+
+const EMPLOYMENT_TYPE_MAPPING: { [key: string]: string } = {
+  'FULL TIME EMPLOYEE': 'FTE',
+  'FULL TIME CONSULTANT': 'FTC',
+  'FULL TIME CONSULANT': 'FTC', // Handles typo "consulant" in DB
+  'FULL TIME INTERN': 'FTI',
+  'FTE': 'FTE',
+  'FTC': 'FTC',
+  'FTI': 'FTI',
+};
+
+/** FTE / FTC / FTI, or the upper-cased raw value for anything else ('' when missing). */
+export function normalizeEmploymentType(employmentType?: string | null): string {
+  const rawType = (employmentType ?? '').trim().toUpperCase();
+  return EMPLOYMENT_TYPE_MAPPING[rawType] || rawType;
+}
 
 @Injectable()
 export class LeaveAllocationService {
@@ -17,6 +35,30 @@ export class LeaveAllocationService {
   private readonly STANDARD_WORKDAY_HOURS = 8;
 
   constructor(private readonly databaseService: DatabaseService) {}
+
+  /** Leave types whose balances are not mapped to a year (COMP_OFF). */
+  async getYearlessLeaveTypeIds(orgId: number): Promise<Set<number>> {
+    const rows = await this.databaseService.connection
+      .select({ id: leaveTypesTable.id })
+      .from(leaveTypesTable)
+      .where(and(eq(leaveTypesTable.orgId, orgId), eq(leaveTypesTable.code, 'COMP_OFF')));
+    return new Set(rows.map((row) => row.id));
+  }
+
+  /** Current leave year for allocations: the IST calendar year, but never a year that is not open yet. */
+  async getAllocationYear(): Promise<number> {
+    const [row] = await this.databaseService.connection
+      .select({ year: sql<number | null>`max(${leaveYearRunsTable.year})` })
+      .from(leaveYearRunsTable)
+      .where(isNotNull(leaveYearRunsTable.openedAt));
+    const openYear = row?.year ? Number(row.year) : currentIstYear();
+    return Math.min(currentIstYear(), openYear);
+  }
+
+  /** Rows of a leave year plus year-less (comp-off) rows: for "which types already have a row". */
+  private balanceYearFilter(year: number) {
+    return or(eq(leaveBalancesTable.year, year), isNull(leaveBalancesTable.year));
+  }
 
   /**
    * Check whether a user's Date of Joining (DOJ) is less than one month ago.
@@ -69,10 +111,24 @@ export class LeaveAllocationService {
       return true;
     }
 
+    // Only balances of the joining year count: a December joiner who first signs in after the
+    // year-end run already has next-year rows but still needs the joining-year allocation.
+    const [user] = await db
+      .select({ dateOfJoining: usersTable.dateOfJoining })
+      .from(usersTable)
+      .where(eq(usersTable.id, userId))
+      .limit(1);
+    const joiningYear = user?.dateOfJoining ? yearOf(getYYYYMMDD(user.dateOfJoining)) : null;
+
     const [existingBalance] = await db
       .select({ id: leaveBalancesTable.id })
       .from(leaveBalancesTable)
-      .where(eq(leaveBalancesTable.userId, userId))
+      .where(
+        and(
+          eq(leaveBalancesTable.userId, userId),
+          joiningYear === null ? undefined : eq(leaveBalancesTable.year, joiningYear),
+        ),
+      )
       .limit(1);
 
     return Boolean(existingBalance);
@@ -129,13 +185,20 @@ export class LeaveAllocationService {
     const asOfDate = /^\d{4}-\d{2}-\d{2}$/.test(parsedDoj)
       ? parsedDoj
       : getYYYYMMDD(new Date());
+    const allocationYear = yearOf(asOfDate);
+    const yearlessTypeIds = await this.getYearlessLeaveTypeIds(user.orgId);
 
     try {
       await db.transaction(async (tx) => {
         const existingBalances = await tx
           .select({ leaveTypeId: leaveBalancesTable.leaveTypeId })
           .from(leaveBalancesTable)
-          .where(eq(leaveBalancesTable.userId, user.id));
+          .where(
+            and(
+              eq(leaveBalancesTable.userId, user.id),
+              this.balanceYearFilter(allocationYear),
+            ),
+          );
 
         const existingLeaveTypeIds = new Set(
           existingBalances.map((balance) => balance.leaveTypeId),
@@ -149,6 +212,7 @@ export class LeaveAllocationService {
           await tx.insert(leaveBalancesTable).values({
             userId: user.id,
             leaveTypeId: leaveType.id,
+            year: yearlessTypeIds.has(leaveType.id) ? null : allocationYear,
             allocatedHours: '0.00',
             balanceHours: '0.00',
             bookedHours: '0.00',
@@ -248,14 +312,17 @@ export class LeaveAllocationService {
       return { success: true, message: 'Exit: DAY_1 allocation already completed' };
     }
 
-    // Step 5: Load Day-1 Policies
+    // Step 5: Load Day-1 Policies of the joining year (ST-310: allocations belong to a year)
+    const allocationYear = yearOf(joinDateStr);
+    const yearlessTypeIds = await this.getYearlessLeaveTypeIds(user.orgId);
     const policies = await db
       .select()
       .from(leavePoliciesTable)
       .where(
         and(
           eq(leavePoliciesTable.triggerEvent, 'DAY_1'),
-          eq(leavePoliciesTable.orgId, user.orgId)
+          eq(leavePoliciesTable.orgId, user.orgId),
+          eq(leavePoliciesTable.year, allocationYear)
         )
       );
 
@@ -272,9 +339,22 @@ export class LeaveAllocationService {
       .where(
         and(
           eq(leaveBalancesTable.userId, userId),
-          inArray(leaveBalancesTable.leaveTypeId, day1LeaveTypeIds)
+          inArray(leaveBalancesTable.leaveTypeId, day1LeaveTypeIds),
+          eq(leaveBalancesTable.year, allocationYear)
         )
       );
+
+    // Year-less rows (comp-off) may already exist from comp-off flows; never insert them twice.
+    const existingYearlessTypeIds = new Set(
+      (
+        await db
+          .select({ leaveTypeId: leaveBalancesTable.leaveTypeId })
+          .from(leaveBalancesTable)
+          .where(and(eq(leaveBalancesTable.userId, userId), isNull(leaveBalancesTable.year)))
+      ).map((row) => row.leaveTypeId)
+    );
+    const skipExistingYearless = (leaveTypeId: number) =>
+      yearlessTypeIds.has(leaveTypeId) && existingYearlessTypeIds.has(leaveTypeId);
 
     if (existingBalances.length > 0) {
       this.logger.log(`Existing leave balances found for user ${userId}. Logging completion and skipping allocation.`);
@@ -297,18 +377,7 @@ export class LeaveAllocationService {
     }
 
     // Step 6: Employment Type Eligibility
-    const typeMapping: { [key: string]: string } = {
-      'FULL TIME EMPLOYEE': 'FTE',
-      'FULL TIME CONSULTANT': 'FTC',
-      'FULL TIME CONSULANT': 'FTC', // Handles typo "consulant" in DB
-      'FULL TIME INTERN': 'FTI',
-      'FTE': 'FTE',
-      'FTC': 'FTC',
-      'FTI': 'FTI',
-    };
-
-    const rawType = user.employmentType.trim().toUpperCase();
-    const normalizedType = typeMapping[rawType] || rawType;
+    const normalizedType = normalizeEmploymentType(user.employmentType);
 
     const eligibleTypes = ['FTE', 'FTC', 'FTI'];
     const isEligible = eligibleTypes.includes(normalizedType);
@@ -318,9 +387,11 @@ export class LeaveAllocationService {
       try {
         await db.transaction(async (tx) => {
           for (const policy of policies) {
+            if (skipExistingYearless(policy.leaveTypeId)) continue;
             await tx.insert(leaveBalancesTable).values({
               userId,
               leaveTypeId: policy.leaveTypeId,
+              year: yearlessTypeIds.has(policy.leaveTypeId) ? null : allocationYear,
               allocatedHours: '0.00',
               balanceHours: '0.00',
               bookedHours: '0.00',
@@ -353,6 +424,7 @@ export class LeaveAllocationService {
     try {
       await db.transaction(async (tx) => {
         for (const policy of policies) {
+          if (skipExistingYearless(policy.leaveTypeId)) continue;
           // Check employment type match (null-safe)
           const isPolicyEligible = Array.isArray(policy.validEmploymentTypes) && policy.validEmploymentTypes.some(
             (type) => type && type.trim().toUpperCase() === normalizedType
@@ -370,20 +442,12 @@ export class LeaveAllocationService {
 
           if (isPolicyEligible && isAlumniEligible) {
             if (policy.isProrated) {
-              // Prorated Leave (CL & Wellness) using dateOfJoining
-              const [joinYearStr, joinMonthStr, joinDayStr] = dateOfJoining.split('-');
-              const joiningDay = parseInt(joinDayStr, 10);
-              const joiningMonth = parseInt(joinMonthStr, 10);
-
-              let eligibleMonths = 0;
-              if (joiningDay <= 15) {
-                eligibleMonths = 12 - joiningMonth + 1;
-              } else {
-                eligibleMonths = 12 - joiningMonth + 0.5;
-              }
-
-              const annualAllocation = parseFloat(policy.baseAllocationDays.toString());
-              allocationDays = Math.floor((annualAllocation / 12) * eligibleMonths * 2) / 2;
+              // Prorated by joining month (15th rule), rounded down to 0.5 day
+              allocationDays = proRataDays(
+                parseFloat(policy.baseAllocationDays.toString()),
+                dateOfJoining,
+                allocationYear,
+              );
             } else {
               // Fixed Leave using policy.baseAllocationDays
               allocationDays = parseFloat(policy.baseAllocationDays.toString());
@@ -398,6 +462,7 @@ export class LeaveAllocationService {
           await tx.insert(leaveBalancesTable).values({
             userId,
             leaveTypeId: policy.leaveTypeId,
+            year: yearlessTypeIds.has(policy.leaveTypeId) ? null : allocationYear,
             allocatedHours: hours.toFixed(2),
             balanceHours: hours.toFixed(2),
             bookedHours: '0.00',
@@ -513,14 +578,17 @@ export class LeaveAllocationService {
       return { success: true, message: 'Exit: DAY_91 allocation already completed' };
     }
 
-    // Load DAY_91 Policies
+    // Load DAY_91 Policies of the current leave year
+    const allocationYear = await this.getAllocationYear();
+    const yearlessTypeIds = await this.getYearlessLeaveTypeIds(user.orgId);
     const policies = await db
       .select()
       .from(leavePoliciesTable)
       .where(
         and(
           eq(leavePoliciesTable.triggerEvent, 'DAY_91'),
-          eq(leavePoliciesTable.orgId, user.orgId)
+          eq(leavePoliciesTable.orgId, user.orgId),
+          eq(leavePoliciesTable.year, allocationYear)
         )
       );
 
@@ -535,18 +603,7 @@ export class LeaveAllocationService {
     // written once all missing balances are successfully processed.
 
     // Employment Type Eligibility mapping
-    const typeMapping: { [key: string]: string } = {
-      'FULL TIME EMPLOYEE': 'FTE',
-      'FULL TIME CONSULTANT': 'FTC',
-      'FULL TIME CONSULANT': 'FTC', // Handles typo "consulant" in DB
-      'FULL TIME INTERN': 'FTI',
-      'FTE': 'FTE',
-      'FTC': 'FTC',
-      'FTI': 'FTI',
-    };
-
-    const rawType = user.employmentType.trim().toUpperCase();
-    const normalizedType = typeMapping[rawType] || rawType;
+    const normalizedType = normalizeEmploymentType(user.employmentType);
 
     const eligibleTypes = ['FTE', 'FTC', 'FTI'];
     const isEligible = eligibleTypes.includes(normalizedType);
@@ -587,7 +644,8 @@ export class LeaveAllocationService {
             .where(
               and(
                 eq(leaveBalancesTable.userId, userId),
-                eq(leaveBalancesTable.leaveTypeId, policy.leaveTypeId)
+                eq(leaveBalancesTable.leaveTypeId, policy.leaveTypeId),
+                eq(leaveBalancesTable.year, allocationYear)
               )
             )
             .limit(1);
@@ -612,20 +670,12 @@ export class LeaveAllocationService {
 
           if (isPolicyEligible && isAlumniEligible) {
             if (policy.isProrated) {
-              // Prorated logic based on original dateOfJoining
-              const [joinYearStr, joinMonthStr, joinDayStr] = dateOfJoining.split('-');
-              const joiningDay = parseInt(joinDayStr, 10);
-              const joiningMonth = parseInt(joinMonthStr, 10);
-
-              let eligibleMonths = 0;
-              if (joiningDay <= 15) {
-                eligibleMonths = 12 - joiningMonth + 1;
-              } else {
-                eligibleMonths = 12 - joiningMonth + 0.5;
-              }
-
-              const annualAllocation = parseFloat(policy.baseAllocationDays.toString());
-              allocationDays = Math.floor((annualAllocation / 12) * eligibleMonths * 2) / 2;
+              // Prorated by joining month; full allocation if joined in an earlier year
+              allocationDays = proRataDays(
+                parseFloat(policy.baseAllocationDays.toString()),
+                dateOfJoining,
+                allocationYear,
+              );
             } else {
               allocationDays = parseFloat(policy.baseAllocationDays.toString());
             }
@@ -636,6 +686,7 @@ export class LeaveAllocationService {
           await tx.insert(leaveBalancesTable).values({
             userId,
             leaveTypeId: policy.leaveTypeId,
+            year: yearlessTypeIds.has(policy.leaveTypeId) ? null : allocationYear,
             allocatedHours: hours.toFixed(2),
             balanceHours: hours.toFixed(2),
             bookedHours: '0.00',

@@ -358,6 +358,10 @@ export const leavePolicies = pgTable("leave_policies", {
   accrualRule: jsonb("accrual_rule"),
   carryForwardRule: jsonb("carry_forward_rule"),
   maxBalance: numeric("max_balance", { precision: 6, scale: 2 }),
+  // Leave year this rule applies to (a type is usable for a date only if a policy exists for its year).
+  year: integer("year").notNull(),
+  // Optional per-year label, e.g. WL in 2027 = "Wellness/Casual Leave".
+  displayName: text("display_name"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
 });
@@ -383,6 +387,8 @@ export const leaveBalances = pgTable("leave_balances", {
     .notNull()
     .default("0"),
   asOfDate: date("as_of_date").notNull(),
+  // Leave year of this allocation; null for year-less types (COMP_OFF).
+  year: integer("year"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
   legacyCreatedAt: timestamp("createdAt", { withTimezone: true }),
@@ -407,6 +413,10 @@ export const leaveRequests = pgTable("leave_requests", {
     .default("custom"),
   halfDaySegment: varchar("half_day_segment", { length: 20 }),
   hours: numeric("hours", { precision: 6, scale: 2 }).notNull(),
+  // For a request spanning two leave years: hours charged to the start date's year (rest go to the end date's year).
+  priorYearHours: numeric("prior_year_hours", { precision: 6, scale: 2 })
+    .notNull()
+    .default("0"),
   reason: text("reason"),
   state: leaveStateEnum().notNull().default("pending"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
@@ -756,6 +766,21 @@ export const leaveAllocationLogs = pgTable(
 
 export const leaveAllocationLogsTable = leaveAllocationLogs;
 
+// One row per leave year: when its year-end run happens and whether the year is open for leave.
+export const leaveYearRuns = pgTable("leave_year_runs", {
+  year: integer("year").primaryKey(),
+  runAt: timestamp("run_at", { withTimezone: true }).notNull(),
+  alertEmail: text("alert_email"),
+  status: varchar("status", { length: 20 }).notNull().default("scheduled"), // scheduled | running | completed | failed
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  openedAt: timestamp("opened_at", { withTimezone: true }),
+  report: jsonb("report"),
+  error: text("error"),
+});
+
+export const leaveYearRunsTable = leaveYearRuns;
+
 export const schema = {
   orgs,
   departments,
@@ -790,6 +815,7 @@ export const schema = {
   mvUserProductivityDaily,
   mvLeaveTrendsMonthly,
   leaveAllocationLogs,
+  leaveYearRuns,
 };
 
 // Legacy aliases to maintain compatibility with existing imports

@@ -37,6 +37,8 @@ export class OrgService {
       .select({
         id: leavePoliciesTable.id,
         leaveTypeId: leavePoliciesTable.leaveTypeId,
+        year: leavePoliciesTable.year,
+        displayName: leavePoliciesTable.displayName,
         leaveTypeCode: leaveTypesTable.code,
         leaveTypeName: leaveTypesTable.name,
         paid: leaveTypesTable.paid,

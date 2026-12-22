@@ -33,6 +33,7 @@ import {
   payableDaysTable,
   leaveRequestsTable,
   leaveTypesTable,
+  leaveYearRunsTable,
   notificationsTable,
   projectsTable,
   rolesTable,
@@ -58,6 +59,14 @@ import { checkAdminSelfAction } from '../../common/utils/self-action.utils';
 import { getYYYYMMDD } from "../../common/utils/access-control.util";
 import { Cron } from "@nestjs/schedule";
 import nodemailer from "nodemailer";
+import {
+  balanceParts,
+  compOffExpiryDays,
+  compOffHalfDayMinHours,
+  currentIstYear,
+  isCasualLockActive,
+  yearOf,
+} from "./leave-year.rules";
 
 interface ListLeaveRequestsParams {
   actor?: AuthenticatedUser;
@@ -130,13 +139,12 @@ const HALF_DAY_HOURS = HOURS_PER_WORKING_DAY / 2;
 const HOURS_NEGATIVE_TOLERANCE = 1e-6;
 const COMP_OFF_LEAVE_CODE = "COMP_OFF";
 const LWP_LEAVE_CODE = "LWP";
-const TIMESHEET_HALF_DAY_MIN_HOURS = 3;
 const TIMESHEET_FULL_DAY_MIN_HOURS = 6;
 const COMP_OFF_FULL_DAY_HOURS = HOURS_PER_WORKING_DAY;
 const COMP_OFF_HALF_DAY_HOURS = COMP_OFF_FULL_DAY_HOURS / 2;
-const COMP_OFF_LEGACY_EXPIRY_DAYS = 30;
-const COMP_OFF_EXPIRY_DAYS = 60;
-const COMP_OFF_60_DAYS_EFFECTIVE_DATE = "2026-11-01";
+const CASUAL_LEAVE_CODE = "CL";
+// ST-314: types that cannot be applied for during the notice period (PRL and Wellness/Casual are allowed).
+const NOTICE_RESTRICTED_LEAVE_CODES = new Set(["CL", "L&D", "VS", "VCL", "WDL", "EL"]);
 const MAX_LEAVE_DOCUMENT_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_LEAVE_DOCUMENT_MIME_TYPES = new Set([
   "application/pdf",
@@ -329,7 +337,7 @@ export class LeavesService {
     const balanceSnapshot = await this.fetchLeaveBalanceSnapshot(
       tx,
       userId,
-      leaveTypeId,
+      leaveTypeId, null
     );
 
     await this.updateLeaveBalanceFromSnapshot(tx, balanceSnapshot, {
@@ -508,8 +516,13 @@ export class LeavesService {
     }
   }
 
-  async listBalances(userId: number) {
+  /**
+   * Balances of one leave year (default: the current year, never one that is not open yet),
+   * plus year-less comp-off. Earlier years stay retrievable with `year`.
+   */
+  async listBalances(userId: number, year?: number) {
     const db = this.database.connection;
+    const balanceYear = year ?? (await this.getDisplayLeaveYear());
 
     const [userOrg] = await db
       .select({ orgId: usersTable.orgId })
@@ -534,6 +547,7 @@ export class LeavesService {
         bookedHours: leaveBalancesTable.bookedHours,
         allocatedHours: leaveBalancesTable.allocatedHours,
         asOfDate: leaveBalancesTable.asOfDate,
+        year: leaveBalancesTable.year,
         leaveType: {
           id: leaveTypesTable.id,
           code: leaveTypesTable.code,
@@ -547,21 +561,33 @@ export class LeavesService {
         leaveTypesTable,
         eq(leaveBalancesTable.leaveTypeId, leaveTypesTable.id)
       )
-      .where(eq(leaveBalancesTable.userId, userId));
+      .where(
+        and(
+          eq(leaveBalancesTable.userId, userId),
+          or(eq(leaveBalancesTable.year, balanceYear), isNull(leaveBalancesTable.year))
+        )
+      );
+
+    const displayNames = await this.getLeaveTypeDisplayNames(db);
 
     const balances = rows.map((row) => ({
       id: row.id,
       leaveTypeId: row.leaveTypeId,
+      year: row.year,
       balanceHours: this.normalizeHours(Number(row.balanceHours ?? 0)),
       pendingHours: this.normalizeHours(Number(row.pendingHours ?? 0)),
       bookedHours: this.normalizeHours(Number(row.bookedHours ?? 0)),
       allocatedHours: this.normalizeHours(Number(row.allocatedHours ?? 0)),
       asOfDate: row.asOfDate,
-      leaveType: row.leaveType,
+      leaveType: {
+        ...row.leaveType,
+        name: displayNames.get(`${row.leaveTypeId}:${balanceYear}`) ?? row.leaveType.name,
+        managedByPnc: this.isPrivilegedLeaveType(row.leaveType.code, row.leaveType.name),
+      },
     }));
 
     // Calculate dynamic summary values from leave_balances
-    const earnLeaveCodes = new Set(["CL", "WL", COMP_OFF_LEAVE_CODE]);
+    const earnLeaveCodes = new Set(["CL", "WL", "PRL", COMP_OFF_LEAVE_CODE]);
 
     let sumBalanceHours = 0;
     let sumAllocatedHours = 0;
@@ -585,7 +611,9 @@ export class LeavesService {
       .where(
         and(
           eq(leaveRequestsTable.userId, userId),
-          eq(leaveRequestsTable.state, "pending")
+          eq(leaveRequestsTable.state, "pending"),
+          sql`extract(year from ${leaveRequestsTable.startDate} at time zone 'UTC') <= ${balanceYear}`,
+          sql`extract(year from ${leaveRequestsTable.endDate} at time zone 'UTC') >= ${balanceYear}`
         )
       );
 
@@ -597,7 +625,9 @@ export class LeavesService {
       .where(
         and(
           eq(leaveRequestsTable.userId, userId),
-          eq(leaveRequestsTable.state, "approved")
+          eq(leaveRequestsTable.state, "approved"),
+          sql`extract(year from ${leaveRequestsTable.startDate} at time zone 'UTC') <= ${balanceYear}`,
+          sql`extract(year from ${leaveRequestsTable.endDate} at time zone 'UTC') >= ${balanceYear}`
         )
       );
 
@@ -609,6 +639,7 @@ export class LeavesService {
 
     return {
       userId,
+      year: balanceYear,
       summary: {
         availableEarnedLeaves,
         totalAllocatedEarnedLeaves,
@@ -621,14 +652,15 @@ export class LeavesService {
 
   async listBalancesForActor(
     actor: AuthenticatedUser,
-    requestedUserId?: number
+    requestedUserId?: number,
+    year?: number
   ) {
     if (!requestedUserId || Number.isNaN(requestedUserId)) {
-      return this.listBalances(actor.id);
+      return this.listBalances(actor.id, year);
     }
 
     if (requestedUserId === actor.id) {
-      return this.listBalances(actor.id);
+      return this.listBalances(actor.id, year);
     }
 
     const db = this.database.connection;
@@ -648,7 +680,7 @@ export class LeavesService {
     }
 
     if (this.hasOrgWideLeaveBalanceAccess(actor)) {
-      return this.listBalances(requestedUserId);
+      return this.listBalances(requestedUserId, year);
     }
 
     const isDirectReport =
@@ -657,7 +689,7 @@ export class LeavesService {
       Number(targetUser.managerId) === actor.id;
 
     if (this.isReportingManager(actor) && isDirectReport) {
-      return this.listBalances(requestedUserId);
+      return this.listBalances(requestedUserId, year);
     }
 
     throw new ForbiddenException(
@@ -667,7 +699,8 @@ export class LeavesService {
 
   async listBalancesForActorByEmail(
     actor: AuthenticatedUser,
-    requestedEmail: string
+    requestedEmail: string,
+    year?: number
   ) {
     const normalizedEmail = requestedEmail.trim().toLowerCase();
 
@@ -676,7 +709,7 @@ export class LeavesService {
     }
 
     if (normalizedEmail === actor.email.trim().toLowerCase()) {
-      return this.listBalances(actor.id);
+      return this.listBalances(actor.id, year);
     }
 
     const db = this.database.connection;
@@ -701,7 +734,7 @@ export class LeavesService {
     }
 
     if (this.hasOrgWideLeaveBalanceAccess(actor)) {
-      return this.listBalances(targetUser.id);
+      return this.listBalances(targetUser.id, year);
     }
 
     const isDirectReport =
@@ -710,7 +743,7 @@ export class LeavesService {
       Number(targetUser.managerId) === actor.id;
 
     if (this.isReportingManager(actor) && isDirectReport) {
-      return this.listBalances(targetUser.id);
+      return this.listBalances(targetUser.id, year);
     }
 
     throw new ForbiddenException(
@@ -718,8 +751,13 @@ export class LeavesService {
     );
   }
 
-  async listLeaveTypes(orgId: number) {
+  /**
+   * Leave types usable in a leave year (those with a policy for it), named for that year.
+   * Defaults to the current year; the form passes the selected date's year.
+   */
+  async listLeaveTypes(orgId: number, year?: number) {
     const db = this.database.connection;
+    const typeYear = year ?? (await this.getDisplayLeaveYear());
 
     const types = await db
       .select({
@@ -730,11 +768,25 @@ export class LeavesService {
         requiresApproval: leaveTypesTable.requiresApproval,
         description: leaveTypesTable.description,
         maxPerRequestHours: leaveTypesTable.maxPerRequestHours,
+        displayName: leavePoliciesTable.displayName,
       })
       .from(leaveTypesTable)
+      .innerJoin(
+        leavePoliciesTable,
+        and(
+          eq(leavePoliciesTable.leaveTypeId, leaveTypesTable.id),
+          eq(leavePoliciesTable.year, typeYear)
+        )
+      )
       .where(eq(leaveTypesTable.orgId, orgId));
 
-    return types;
+    return types.map(({ displayName, ...type }) => ({
+      ...type,
+      name: displayName ?? type.name,
+      year: typeYear,
+      // PnC-handled: 0 allocation; employees are told to contact pnc@navgurukul.org.
+      managedByPnc: this.isPrivilegedLeaveType(type.code, type.name),
+    }));
   }
 
   async listLeaveRequests(params: ListLeaveRequestsParams = {}) {
@@ -842,6 +894,7 @@ export class LeavesService {
     const query = filters.length > 0 ? baseQuery.where(and(...filters)) : baseQuery;
 
     const rows = await query.orderBy(desc(leaveRequestsTable.requestedAt));
+    const displayNames = await this.getLeaveTypeDisplayNames(db);
 
     return rows.map((row) => ({
       id: row.id,
@@ -857,7 +910,9 @@ export class LeavesService {
       },
       leaveType: {
         id: Number(row.leaveTypeId),
-        name: row.leaveTypeName,
+        name:
+          displayNames.get(`${row.leaveTypeId}:${yearOf(row.startDate)}`) ??
+          row.leaveTypeName,
         code: row.leaveTypeCode ?? null,
       },
       state: row.state,
@@ -938,6 +993,7 @@ export class LeavesService {
       )
       .where(and(...conditions))
       .orderBy(desc(leaveRequestsTable.requestedAt));
+    const displayNames = await this.getLeaveTypeDisplayNames(db);
 
     return rows.map((row) => ({
       id: row.id,
@@ -954,7 +1010,12 @@ export class LeavesService {
       ),
       requestedAt: row.requestedAt,
       updatedAt: row.updatedAt,
-      leaveType: row.leaveType,
+      leaveType: {
+        ...row.leaveType,
+        name:
+          displayNames.get(`${row.leaveType.id}:${yearOf(row.startDate)}`) ??
+          row.leaveType.name,
+      },
     }));
   }
 
@@ -1071,8 +1132,7 @@ export class LeavesService {
 
       const overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
       if (overlapsNoticePeriod) {
-        const restrictedLeaveTypeIds = [2, 13, 14, 15, 10, 1]; // CL (2), L&D (13), VS (14), VCL (15), Wedding (10), EL (1)
-        if (restrictedLeaveTypeIds.includes(payload.leaveTypeId)) {
+        if (await this.isNoticeRestrictedLeaveType(payload.leaveTypeId)) {
           throw new BadRequestException('Cannot apply for or modify restricted leaves during the notice period.');
         }
       }
@@ -1081,6 +1141,8 @@ export class LeavesService {
     if (endDate < startDate) {
       throw new BadRequestException("End date cannot be before start date");
     }
+
+    await this.assertDatesInOpenLeaveYear(startDate, endDate);
 
     let requiresApproval = true;
     let isPaidLeave = true;
@@ -1139,6 +1201,17 @@ export class LeavesService {
         }
       }
 
+      // ST-314: from 2027, Vipassana Seva also needs the Vipassana course completion certificate.
+      if (
+        this.isVipassanaSevaLeaveType(leaveType) &&
+        yearOf(startDate) >= 2027 &&
+        (uploadedDocuments?.length ?? 0) < 2
+      ) {
+        throw new BadRequestException(
+          "Vipassana Seva Leave needs two documents: the Seva confirmation and your Vipassana course completion certificate",
+        );
+      }
+
       if (uploadedDocuments && uploadedDocuments.length > 0) {
         for (const doc of uploadedDocuments) {
           if (doc.size > MAX_LEAVE_DOCUMENT_UPLOAD_BYTES) {
@@ -1180,22 +1253,12 @@ export class LeavesService {
         );
       }
 
-      const [policy] = await tx
-        .select()
-        .from(leavePoliciesTable)
-        .where(
-          and(
-            eq(leavePoliciesTable.leaveTypeId, payload.leaveTypeId),
-            eq(leavePoliciesTable.orgId, orgId)
-          )
-        )
-        .limit(1);
-
-      if (!policy) {
-        throw new BadRequestException(
-          "No leave policy configured for the selected leave type"
-        );
-      }
+      await this.assertPolicyForYears(
+        tx,
+        orgId,
+        leaveType,
+        Array.from(new Set([yearOf(startDate), yearOf(endDate)]))
+      );
 
       const { workingDays, totalHours } = await this.calculateWorkingHours(
         orgId,
@@ -1262,6 +1325,22 @@ export class LeavesService {
           `Requested hours exceed available working hours (${totalHours})`
         );
       }
+
+      // ST-310: a request crossing into the next year is charged to each year by its working days.
+      const priorYearHours = await this.computePriorYearHours(
+        orgId,
+        startDate,
+        endDate,
+        requestedDurationType,
+        requestedHours
+      );
+      const yearParts = this.requestYearParts({
+        leaveTypeCode: leaveType.code,
+        startDate,
+        endDate,
+        hours: requestedHours,
+        priorYearHours,
+      });
 
       const overlappingRequests = await tx
         .select({
@@ -1330,36 +1409,32 @@ export class LeavesService {
       // Check if this is an LWP (Leave Without Pay) leave type
 
       if (isLWP) {
-        const lwpBalance = await this.fetchLeaveBalanceSnapshot(
+        await this.assertRequestBalance(
           tx,
           userId,
           payload.leaveTypeId,
+          yearParts,
+          'Insufficient LWP balance. You cannot apply for more than your available balance.',
         );
-
-        if (
-          lwpBalance.balanceHours <= 0 ||
-          requestedHours > lwpBalance.balanceHours
-        ) {
-          throw new BadRequestException(
-            'Insufficient LWP balance. You cannot apply for more than your available balance.',
-          );
-        }
       }
 
-      let balanceSnapshot: LeaveBalanceSnapshot | null = null;
       // Track balance for both paid leaves and LWP
       const shouldTrackBalance = isPaidLeave || isLWP;
       if (shouldTrackBalance) {
-        balanceSnapshot = await this.fetchLeaveBalanceSnapshot(
-          tx,
-          userId,
-          payload.leaveTypeId
-        );
-
-        if (balanceSnapshot.balanceHours < requestedHours) {
-          throw new BadRequestException(
-            "Insufficient leave balance for this leave type"
+        for (const part of yearParts) {
+          const snapshot = await this.fetchLeaveBalanceSnapshot(
+            tx,
+            userId,
+            payload.leaveTypeId,
+            part.year
           );
+          if (snapshot.balanceHours < part.hours) {
+            throw new BadRequestException(
+              yearParts.length > 1
+                ? `Insufficient leave balance for this leave type in ${part.year}`
+                : "Insufficient leave balance for this leave type"
+            );
+          }
         }
       }
 
@@ -1380,6 +1455,7 @@ export class LeavesService {
           durationType: requestedDurationType,
           halfDaySegment: requestedHalfDaySegment,
           hours: requestedHours.toString(),
+          priorYearHours: priorYearHours.toFixed(2),
           reason: payload.reason ?? null,
           state: shouldAutoApprove ? "approved" : "pending",
           requestedAt,
@@ -1414,18 +1490,15 @@ export class LeavesService {
       }
 
       if (isPaidLeave || isLWP) {
-        if (!balanceSnapshot) {
-          throw new BadRequestException(
-            "Leave balance not found for user and leave type",
-          );
+        // For all paid leaves and LWP, move from balance to the correct bucket (per leave year).
+        for (const part of yearParts) {
+          await this.adjustLeaveBalance(tx, userId, payload.leaveTypeId, part.year, {
+            balanceHours: -part.hours,
+            ...(shouldAutoApprove
+              ? { bookedHours: part.hours }
+              : { pendingHours: part.hours }),
+          });
         }
-        // For all paid leaves and LWP, move from balance to the correct bucket.
-        await this.updateLeaveBalanceFromSnapshot(tx, balanceSnapshot, {
-          balanceHours: -requestedHours,
-          ...(shouldAutoApprove
-            ? { bookedHours: requestedHours }
-            : { pendingHours: requestedHours }),
-        });
       }
 
       // If the request was auto-approved, recalculate payable days for affected cycles
@@ -1482,6 +1555,10 @@ export class LeavesService {
       .from(leaveTypesTable)
       .where(eq(leaveTypesTable.id, payload.leaveTypeId))
       .limit(1);
+    // Name for the leave date's year (e.g. "Wellness/Casual Leave" in 2027); classifiers keep using the type name.
+    const leaveTypeLabel = leaveTypeInfo
+      ? await this.leaveTypeLabel(payload.leaveTypeId, leaveTypeInfo.name, startDate, db)
+      : "Leave";
 
     const [managerInfo] = userInfo?.managerId
       ? await db
@@ -1505,7 +1582,7 @@ export class LeavesService {
       userName: userInfo?.name ?? `User ${userId}`,
       userSlackId: userInfo?.slackId ?? null,
       userDiscordId: userInfo?.discordId ?? null,
-      leaveTypeName: leaveTypeInfo?.name ?? "Leave",
+      leaveTypeName: leaveTypeLabel,
       leaveTypeCode: leaveTypeInfo?.code ?? null,
       reason: payload.reason ?? null,
     };
@@ -1530,7 +1607,7 @@ export class LeavesService {
         managerEmail: managerInfo?.email ?? null,
         employeeName: userInfo?.name ?? `User ${userId}`,
         employeeEmail: userInfo?.email ?? null,
-        leaveTypeName: leaveTypeInfo.name,
+        leaveTypeName: leaveTypeLabel,
         startDate,
         endDate,
         courseOrProgrammeName: payload.courseOrProgrammeName?.trim() ?? null,
@@ -1550,7 +1627,7 @@ export class LeavesService {
         managerEmail: managerInfo?.email ?? null,
         employeeName: userInfo?.name ?? `User ${userId}`,
         employeeEmail: userInfo?.email ?? null,
-        leaveTypeName: leaveTypeInfo.name,
+        leaveTypeName: leaveTypeLabel,
         startDate,
         endDate,
       });
@@ -1649,6 +1726,7 @@ export class LeavesService {
     }
 
     this.enforcePastDateWindowForNonPrivilegedActor(startDate, endDate, actor);
+    await this.assertDatesInOpenLeaveYear(startDate, endDate);
 
     return db.transaction(async (tx) => {
       const [existingRequest] = await tx
@@ -1659,6 +1737,7 @@ export class LeavesService {
           leaveTypeId: leaveRequestsTable.leaveTypeId,
           state: leaveRequestsTable.state,
           hours: leaveRequestsTable.hours,
+          priorYearHours: leaveRequestsTable.priorYearHours,
           leaveTypePaid: leaveTypesTable.paid,
           leaveTypeCode: leaveTypesTable.code,
           leaveTypeName: leaveTypesTable.name,
@@ -1701,8 +1780,7 @@ export class LeavesService {
 
         const overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
         if (overlapsNoticePeriod) {
-          const restrictedLeaveTypeIds = [2, 13, 14, 15, 10, 1]; // CL (2), L&D (13), VS (14), VCL (15), Wedding (10), EL (1)
-          if (restrictedLeaveTypeIds.includes(payload.leaveTypeId)) {
+          if (await this.isNoticeRestrictedLeaveType(payload.leaveTypeId)) {
             throw new BadRequestException('Cannot apply for or modify restricted leaves during the notice period.');
           }
         }
@@ -1729,6 +1807,9 @@ export class LeavesService {
         throw new BadRequestException("Comp-off leave requests cannot be edited");
       }
 
+      // Editing restores the old balance, so a carried-forward CL is locked like a rejection.
+      await this.assertCasualLeaveNotLocked(tx, existingRequest);
+
       const [targetLeaveType] = await tx
         .select({
           id: leaveTypesTable.id,
@@ -1749,22 +1830,12 @@ export class LeavesService {
         throw new NotFoundException("Leave type not found for this organisation");
       }
 
-      const [policy] = await tx
-        .select({ id: leavePoliciesTable.id })
-        .from(leavePoliciesTable)
-        .where(
-          and(
-            eq(leavePoliciesTable.leaveTypeId, payload.leaveTypeId),
-            eq(leavePoliciesTable.orgId, actor.orgId)
-          )
-        )
-        .limit(1);
-
-      if (!policy) {
-        throw new BadRequestException(
-          "No leave policy configured for the selected leave type"
-        );
-      }
+      await this.assertPolicyForYears(
+        tx,
+        actor.orgId,
+        targetLeaveType,
+        Array.from(new Set([yearOf(startDate), yearOf(endDate)]))
+      );
 
       await this.syncBereavementLeaveRequestDetails(
         tx,
@@ -1899,6 +1970,21 @@ export class LeavesService {
         );
       }
 
+      const nextPriorYearHours = await this.computePriorYearHours(
+        actor.orgId,
+        startDate,
+        endDate,
+        requestedDurationType,
+        requestedHours
+      );
+      const nextYearParts = this.requestYearParts({
+        leaveTypeCode: targetLeaveType.code,
+        startDate,
+        endDate,
+        hours: requestedHours,
+        priorYearHours: nextPriorYearHours,
+      });
+
       const previousHours = Number(existingRequest.hours ?? 0);
       const previousLeaveTypeId = Number(existingRequest.leaveTypeId);
       const previousPaidLeave = existingRequest.leaveTypePaid ?? true;
@@ -1912,54 +1998,48 @@ export class LeavesService {
       const nextShouldTrackBalance = nextPaidLeave || nextIsLWP;
 
       if (previousShouldTrackBalance) {
-        await this.ensureLeaveBalanceRow(
+        await this.adjustRequestBalance(
           tx,
-          existingRequest.userId,
-          previousLeaveTypeId
+          existingRequest,
+          (hours) =>
+            existingRequest.state === "pending"
+              ? { balanceHours: hours, pendingHours: -hours }
+              : { balanceHours: hours, bookedHours: -hours },
+          { ensureRow: true }
         );
-
-        if (existingRequest.state === "pending") {
-          await this.adjustLeaveBalance(tx, existingRequest.userId, previousLeaveTypeId, {
-            balanceHours: previousHours,
-            pendingHours: -previousHours,
-          });
-        } else {
-          await this.adjustLeaveBalance(tx, existingRequest.userId, previousLeaveTypeId, {
-            balanceHours: previousHours,
-            bookedHours: -previousHours,
-          });
-        }
       }
 
       if (nextShouldTrackBalance) {
-        await this.ensureLeaveBalanceRow(
-          tx,
-          existingRequest.userId,
-          payload.leaveTypeId
-        );
-
-        const nextSnapshot = await this.fetchLeaveBalanceSnapshot(
-          tx,
-          existingRequest.userId,
-          payload.leaveTypeId
-        );
-
-        if (nextSnapshot.balanceHours < requestedHours) {
-          throw new BadRequestException(
-            "Insufficient leave balance for this leave type"
+        for (const part of nextYearParts) {
+          await this.ensureLeaveBalanceRow(
+            tx,
+            existingRequest.userId,
+            payload.leaveTypeId,
+            part.year
           );
-        }
 
-        if (existingRequest.state === "pending") {
-          await this.updateLeaveBalanceFromSnapshot(tx, nextSnapshot, {
-            balanceHours: -requestedHours,
-            pendingHours: requestedHours,
-          });
-        } else {
-          await this.updateLeaveBalanceFromSnapshot(tx, nextSnapshot, {
-            balanceHours: -requestedHours,
-            bookedHours: requestedHours,
-          });
+          const nextSnapshot = await this.fetchLeaveBalanceSnapshot(
+            tx,
+            existingRequest.userId,
+            payload.leaveTypeId,
+            part.year
+          );
+
+          if (nextSnapshot.balanceHours < part.hours) {
+            throw new BadRequestException(
+              nextYearParts.length > 1
+                ? `Insufficient leave balance for this leave type in ${part.year}`
+                : "Insufficient leave balance for this leave type"
+            );
+          }
+
+          await this.updateLeaveBalanceFromSnapshot(
+            tx,
+            nextSnapshot,
+            existingRequest.state === "pending"
+              ? { balanceHours: -part.hours, pendingHours: part.hours }
+              : { balanceHours: -part.hours, bookedHours: part.hours }
+          );
         }
       }
 
@@ -1972,6 +2052,7 @@ export class LeavesService {
           durationType: requestedDurationType,
           halfDaySegment: requestedHalfDaySegment,
           hours: requestedHours.toFixed(2),
+          priorYearHours: nextPriorYearHours.toFixed(2),
           reason:
             payload.reason !== undefined
               ? payload.reason
@@ -2088,6 +2169,7 @@ export class LeavesService {
           state: leaveRequestsTable.state,
           createdAt: leaveRequestsTable.createdAt,
           hours: leaveRequestsTable.hours,
+          priorYearHours: leaveRequestsTable.priorYearHours,
           leaveTypeId: leaveRequestsTable.leaveTypeId,
           leaveTypePaid: leaveTypesTable.paid,
           leaveTypeCode: leaveTypesTable.code,
@@ -2158,20 +2240,11 @@ export class LeavesService {
       const shouldRestoreBalance = isPaidLeave || isLWP;
 
       if (shouldRestoreBalance) {
-        await this.ensureLeaveBalanceRow(
+        updatedBalance = await this.adjustRequestBalance(
           tx,
-          existingRequest.userId,
-          existingRequest.leaveTypeId
-        );
-
-        updatedBalance = await this.adjustLeaveBalance(
-          tx,
-          existingRequest.userId,
-          existingRequest.leaveTypeId,
-          {
-            pendingHours: -pendingHours,
-            balanceHours: pendingHours,
-          }
+          existingRequest,
+          (hours) => ({ pendingHours: -hours, balanceHours: hours }),
+          { ensureRow: true }
         );
       }
 
@@ -2269,6 +2342,7 @@ export class LeavesService {
           leaveTypeId: leaveRequestsTable.leaveTypeId,
           state: leaveRequestsTable.state,
           hours: leaveRequestsTable.hours,
+          priorYearHours: leaveRequestsTable.priorYearHours,
           leaveTypePaid: leaveTypesTable.paid,
           leaveTypeCode: leaveTypesTable.code,
           leaveTypeName: leaveTypesTable.name,
@@ -2297,6 +2371,8 @@ export class LeavesService {
         );
       }
 
+      await this.assertCasualLeaveNotLocked(tx, existingRequest);
+
       if (existingRequest.state !== "approved") {
         throw new BadRequestException(
           `Only approved leave requests can be deleted (current state: ${existingRequest.state})`
@@ -2320,20 +2396,11 @@ export class LeavesService {
       const shouldRestoreBalance = isPaidLeave || isLWP;
 
       if (shouldRestoreBalance) {
-        await this.ensureLeaveBalanceRow(
+        updatedBalance = await this.adjustRequestBalance(
           tx,
-          existingRequest.userId,
-          existingRequest.leaveTypeId
-        );
-
-        updatedBalance = await this.adjustLeaveBalance(
-          tx,
-          existingRequest.userId,
-          existingRequest.leaveTypeId,
-          {
-            bookedHours: -approvedHours,
-            balanceHours: approvedHours,
-          }
+          existingRequest,
+          (hours) => ({ bookedHours: -hours, balanceHours: hours }),
+          { ensureRow: true }
         );
       }
 
@@ -2448,7 +2515,11 @@ export class LeavesService {
       }
 
       const [leaveType] = await tx
-        .select({ id: leaveTypesTable.id, orgId: leaveTypesTable.orgId })
+        .select({
+          id: leaveTypesTable.id,
+          orgId: leaveTypesTable.orgId,
+          code: leaveTypesTable.code,
+        })
         .from(leaveTypesTable)
         .where(eq(leaveTypesTable.id, payload.leaveTypeId))
         .limit(1);
@@ -2459,12 +2530,24 @@ export class LeavesService {
         );
       }
 
-      await this.ensureLeaveBalanceRow(tx, payload.userId, payload.leaveTypeId);
+      // Allocation is per leave year (default: the open year); comp-off has no year.
+      const openYear = await this.getOpenLeaveYear(tx);
+      const allocationYear = payload.year ?? openYear;
+      if (allocationYear > openYear) {
+        throw new BadRequestException(
+          `Leave year ${allocationYear} is not open yet; its allocation is created by the year-end run`
+        );
+      }
+      const balanceYear =
+        leaveType.code === COMP_OFF_LEAVE_CODE ? null : allocationYear;
+
+      await this.ensureLeaveBalanceRow(tx, payload.userId, payload.leaveTypeId, balanceYear);
 
       const snapshot = await this.fetchLeaveBalanceSnapshot(
         tx,
         payload.userId,
-        payload.leaveTypeId
+        payload.leaveTypeId,
+        balanceYear
       );
 
       const nextAllocatedHours = this.normalizeHours(
@@ -2513,6 +2596,7 @@ export class LeavesService {
           targetUserId: payload.userId,
           prev: {
             leaveTypeId: payload.leaveTypeId,
+            year: balanceYear,
             allocatedHours: this.normalizeHours(snapshot.allocatedHours),
             balanceHours: this.normalizeHours(snapshot.balanceHours),
             pendingHours: this.normalizeHours(snapshot.pendingHours),
@@ -2531,6 +2615,7 @@ export class LeavesService {
       return {
         userId: payload.userId,
         leaveTypeId: payload.leaveTypeId,
+        year: balanceYear,
         previous: {
           allocatedHours: this.normalizeHours(snapshot.allocatedHours),
           balanceHours: this.normalizeHours(snapshot.balanceHours),
@@ -2648,7 +2733,7 @@ export class LeavesService {
           : 0;
 
       if (timesheet && timesheetHours > 0) {
-        const eligibility = this.calculateCompOffEligibility(timesheetHours);
+        const eligibility = this.calculateCompOffEligibility(timesheetHours, workDateKey);
         if (eligibility.durationType) {
           const [{ creditedSoFar }] = await tx
             .select({
@@ -2783,7 +2868,7 @@ export class LeavesService {
         .limit(1);
 
       const leaveTypeId = await this.ensureCompOffLeaveType(tx, actor.orgId);
-      let snapshot = await this.fetchLeaveBalanceSnapshot(tx, payload.userId, leaveTypeId);
+      let snapshot = await this.fetchLeaveBalanceSnapshot(tx, payload.userId, leaveTypeId, null);
 
       const actorRole = this.getPrivilegedActorRole(actor.roles ?? []);
       if (actorRole) {
@@ -3359,12 +3444,12 @@ export class LeavesService {
 
       if (credit.status === "granted") {
         leaveTypeId = await this.ensureCompOffLeaveType(tx, actor.orgId);
-        await this.ensureLeaveBalanceRow(tx, credit.userId, leaveTypeId);
+        await this.ensureLeaveBalanceRow(tx, credit.userId, leaveTypeId, null);
 
         snapshot = await this.fetchLeaveBalanceSnapshot(
           tx,
           credit.userId,
-          leaveTypeId
+          leaveTypeId, null
         );
 
         const creditHours = Number(credit.creditedHours ?? 0);
@@ -3437,16 +3522,18 @@ export class LeavesService {
    * Calculate comp off eligibility based on timesheet hours
    * Returns the duration type and credited hours
    */
-  private calculateCompOffEligibility(timesheetHours: number): {
+  private calculateCompOffEligibility(timesheetHours: number, workDateKey: string): {
     durationType: "half_day" | "full_day" | null;
     creditedHours: number;
   } {
-    if (timesheetHours < 3) {
+    // ST-314: half day needs 3 h for work until 2026, 4.5 h from 2027.
+    const halfDayMinHours = compOffHalfDayMinHours(workDateKey);
+    if (timesheetHours < halfDayMinHours) {
       return {
         durationType: null,
         creditedHours: 0,
       };
-    } else if (timesheetHours >= 3 && timesheetHours < 6) {
+    } else if (timesheetHours < TIMESHEET_FULL_DAY_MIN_HOURS) {
       return {
         durationType: "half_day",
         creditedHours: COMP_OFF_HALF_DAY_HOURS,
@@ -3497,7 +3584,7 @@ export class LeavesService {
     }
 
     // Calculate comp off eligibility based on timesheet hours
-    const eligibility = this.calculateCompOffEligibility(timesheetHours);
+    const eligibility = this.calculateCompOffEligibility(timesheetHours, workDateKey);
 
     if (!eligibility.durationType) {
       // Not enough hours to grant comp off
@@ -3543,9 +3630,9 @@ export class LeavesService {
     }
 
     const leaveTypeId = await this.ensureCompOffLeaveType(tx, request.orgId);
-    await this.ensureLeaveBalanceRow(tx, request.userId, leaveTypeId);
+    await this.ensureLeaveBalanceRow(tx, request.userId, leaveTypeId, null);
 
-    let snapshot = await this.fetchLeaveBalanceSnapshot(tx, request.userId, leaveTypeId);
+    let snapshot = await this.fetchLeaveBalanceSnapshot(tx, request.userId, leaveTypeId, null);
 
     snapshot = await this.updateLeaveBalanceFromSnapshot(tx, snapshot, {
       balanceHours: finalCreditedHours,
@@ -3624,7 +3711,7 @@ export class LeavesService {
     return db.transaction(async (tx) => {
       await this.expireStalePendingCompOffRequests(tx, orgId, userId, new Date());
 
-      const eligibility = this.calculateCompOffEligibility(timesheetHours);
+      const eligibility = this.calculateCompOffEligibility(timesheetHours, workDateKey);
       const eligibilityHours = Number(eligibility.creditedHours ?? 0);
 
       // If timesheet hours are insufficient, revert any granted comp-off for this date.
@@ -3715,11 +3802,11 @@ export class LeavesService {
 
         if (remainingEligibility > HOURS_NEGATIVE_TOLERANCE && grantedCredits.length > 0) {
           const leaveTypeId = await this.ensureCompOffLeaveType(tx, orgId);
-          await this.ensureLeaveBalanceRow(tx, userId, leaveTypeId);
+          await this.ensureLeaveBalanceRow(tx, userId, leaveTypeId, null);
 
           const now = new Date();
 
-          let snapshot = await this.fetchLeaveBalanceSnapshot(tx, userId, leaveTypeId);
+          let snapshot = await this.fetchLeaveBalanceSnapshot(tx, userId, leaveTypeId, null);
 
           for (const credit of grantedCredits) {
             if (remainingEligibility <= HOURS_NEGATIVE_TOLERANCE) {
@@ -3794,6 +3881,7 @@ export class LeavesService {
           startDate: leaveRequestsTable.startDate,
           endDate: leaveRequestsTable.endDate,
           hours: leaveRequestsTable.hours,
+          priorYearHours: leaveRequestsTable.priorYearHours,
           managerId: usersTable.managerId,
           leaveTypeId: leaveRequestsTable.leaveTypeId,
           leaveTypePaid: leaveTypesTable.paid,
@@ -3899,6 +3987,10 @@ export class LeavesService {
         );
       }
 
+      if (action === "reject") {
+        await this.assertCasualLeaveNotLocked(tx, request);
+      }
+
       const newState = action === "approve" ? "approved" : "rejected";
       const now = new Date();
 
@@ -3958,24 +4050,24 @@ export class LeavesService {
               new Date(request.endDate),
             );
           }
-          await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
-            pendingHours: -requestedHours,
-            bookedHours: requestedHours,
-          });
+          await this.adjustRequestBalance(tx, request, (hours) => ({
+            pendingHours: -hours,
+            bookedHours: hours,
+          }));
         } else if (previousState === "pending") {
           if (request.leaveTypeCode === COMP_OFF_LEAVE_CODE) {
             await this.clearCompOffCreditLinks(tx, request.id);
           }
           // If leave was pending and is now rejected, move hours back to balance
-          await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
-            pendingHours: -requestedHours,
-            balanceHours: requestedHours,
-          });
+          await this.adjustRequestBalance(tx, request, (hours) => ({
+            pendingHours: -hours,
+            balanceHours: hours,
+          }));
         } else if (previousState === "approved") {
-          await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
-            bookedHours: -requestedHours,
-            balanceHours: requestedHours,
-          });
+          await this.adjustRequestBalance(tx, request, (hours) => ({
+            bookedHours: -hours,
+            balanceHours: hours,
+          }));
         }
       }
 
@@ -4115,6 +4207,7 @@ export class LeavesService {
           endDate: leaveRequestsTable.endDate,
           state: leaveRequestsTable.state,
           hours: leaveRequestsTable.hours,
+          priorYearHours: leaveRequestsTable.priorYearHours,
           managerId: usersTable.managerId,
           leaveTypeId: leaveRequestsTable.leaveTypeId,
           leaveTypePaid: leaveTypesTable.paid,
@@ -4195,6 +4288,12 @@ export class LeavesService {
         );
       }
 
+      if (action === "reject") {
+        for (const request of eligible) {
+          await this.assertCasualLeaveNotLocked(tx, request);
+        }
+      }
+
       const newState = action === "approve" ? "approved" : "rejected";
       const eligibleIds = eligible.map((request) => request.id);
       const eligibleIdSet = new Set(eligibleIds);
@@ -4246,11 +4345,14 @@ export class LeavesService {
         const hours = Number(request.hours ?? 0);
 
         if (shouldAdjustBalance) {
-          await this.ensureLeaveBalanceRow(
-            tx,
-            request.userId,
-            request.leaveTypeId
-          );
+          for (const part of this.requestYearParts(request)) {
+            await this.ensureLeaveBalanceRow(
+              tx,
+              request.userId,
+              request.leaveTypeId,
+              part.year
+            );
+          }
 
           if (action === "approve") {
             if (request.leaveTypeCode === COMP_OFF_LEAVE_CODE) {
@@ -4262,23 +4364,23 @@ export class LeavesService {
                 new Date(request.endDate),
               );
             }
-            await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
-              pendingHours: -hours,
-              bookedHours: hours,
-            });
+            await this.adjustRequestBalance(tx, request, (partHours) => ({
+              pendingHours: -partHours,
+              bookedHours: partHours,
+            }));
           } else if (request.state === "pending") {
             if (request.leaveTypeCode === COMP_OFF_LEAVE_CODE) {
               await this.clearCompOffCreditLinks(tx, request.id);
             }
-            await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
-              pendingHours: -hours,
-              balanceHours: hours,
-            });
+            await this.adjustRequestBalance(tx, request, (partHours) => ({
+              pendingHours: -partHours,
+              balanceHours: partHours,
+            }));
           } else if (request.state === "approved") {
-            await this.adjustLeaveBalance(tx, request.userId, request.leaveTypeId, {
-              bookedHours: -hours,
-              balanceHours: hours,
-            });
+            await this.adjustRequestBalance(tx, request, (partHours) => ({
+              bookedHours: -partHours,
+              balanceHours: partHours,
+            }));
           }
         }
 
@@ -4371,7 +4473,7 @@ export class LeavesService {
 
   private isPrivilegedLeaveType(code?: string | null, name?: string | null): boolean {
     const value = `${(code ?? '')} ${(name ?? '')}`.toLowerCase();
-    const privileged = ['maternity', 'parental', 'miscarriage', 'srs', 'adoption'];
+    const privileged = ['maternity', 'parental', 'miscarriage', 'srs', 'adoption', 'tubectomy', 'surrogate'];
     return privileged.some((p) => value.includes(p));
   }
 
@@ -4711,6 +4813,9 @@ export class LeavesService {
       .from(leaveTypesTable)
       .where(eq(leaveTypesTable.id, leave.leaveTypeId))
       .limit(1);
+    const leaveTypeLabel = leaveTypeInfo
+      ? await this.leaveTypeLabel(leave.leaveTypeId, leaveTypeInfo.name, leave.startDate, db)
+      : "Leave";
 
     // Get active projects
     const uniqueProjects = await this.getLatestActiveProjects(leave.userId, leave.orgId);
@@ -4735,7 +4840,7 @@ export class LeavesService {
         userName: userInfo?.name ?? `User ${leave.userId}`,
         userSlackId: userInfo?.slackId ?? null,
         userDiscordId: userInfo?.discordId ?? null,
-        leaveTypeName: leaveTypeInfo?.name ?? "Leave",
+        leaveTypeName: leaveTypeLabel,
         leaveTypeCode: leaveTypeInfo?.code ?? null,
         startDate: leave.startDate,
         endDate: leave.endDate,
@@ -5112,6 +5217,7 @@ export class LeavesService {
         accrualRule: null,
         carryForwardRule: null,
         maxBalance: null,
+        year: currentIstYear(),
       });
     }
 
@@ -5121,7 +5227,8 @@ export class LeavesService {
   private async ensureLeaveBalanceRow(
     tx: DatabaseService["connection"],
     userId: number,
-    leaveTypeId: number
+    leaveTypeId: number,
+    year: number | null
   ) {
     const [existing] = await tx
       .select({ id: leaveBalancesTable.id })
@@ -5129,7 +5236,8 @@ export class LeavesService {
       .where(
         and(
           eq(leaveBalancesTable.userId, userId),
-          eq(leaveBalancesTable.leaveTypeId, leaveTypeId)
+          eq(leaveBalancesTable.leaveTypeId, leaveTypeId),
+          this.balanceYearFilter(year)
         )
       )
       .limit(1);
@@ -5138,12 +5246,264 @@ export class LeavesService {
       await tx.insert(leaveBalancesTable).values({
         userId,
         leaveTypeId,
+        year,
         balanceHours: "0",
         pendingHours: "0",
         bookedHours: "0",
         asOfDate: this.formatDateKey(this.normalizeDateUTC(new Date())),
       });
     }
+  }
+
+  // ---- Leave year (ST-310 / ST-313) ----
+
+  /** Balance rows are per leave year; COMP_OFF rows are year-less (null). */
+  private balanceYearFilter(year: number | null) {
+    return year === null
+      ? isNull(leaveBalancesTable.year)
+      : eq(leaveBalancesTable.year, year);
+  }
+
+  /** Year parts of a request's hours: COMP_OFF has no year; a cross-year request has two parts. */
+  private requestYearParts(request: {
+    leaveTypeCode?: string | null;
+    startDate: Date | string;
+    endDate: Date | string;
+    hours: number | string | null;
+    priorYearHours?: number | string | null;
+  }): { year: number | null; hours: number }[] {
+    const hours = Number(request.hours ?? 0);
+    if (request.leaveTypeCode === COMP_OFF_LEAVE_CODE) {
+      return [{ year: null, hours }];
+    }
+    return balanceParts(
+      request.startDate,
+      request.endDate,
+      hours,
+      Number(request.priorYearHours ?? 0)
+    );
+  }
+
+  /** Apply the same balance movement to every year part of a request. Returns the last snapshot. */
+  private async adjustRequestBalance(
+    tx: DatabaseService["connection"],
+    request: {
+      userId: number;
+      leaveTypeId: number;
+      leaveTypeCode?: string | null;
+      startDate: Date | string;
+      endDate: Date | string;
+      hours: number | string | null;
+      priorYearHours?: number | string | null;
+    },
+    deltas: (hours: number) => LeaveBalanceDelta,
+    options: { ensureRow?: boolean } = {}
+  ): Promise<LeaveBalanceSnapshot | null> {
+    let last: LeaveBalanceSnapshot | null = null;
+    for (const part of this.requestYearParts(request)) {
+      if (options.ensureRow) {
+        await this.ensureLeaveBalanceRow(tx, request.userId, request.leaveTypeId, part.year);
+      }
+      last = await this.adjustLeaveBalance(
+        tx,
+        request.userId,
+        request.leaveTypeId,
+        part.year,
+        deltas(part.hours)
+      );
+    }
+    return last;
+  }
+
+  /** Latest leave year that is open for leave (its year-end run succeeded). */
+  async getOpenLeaveYear(
+    db: DatabaseService["connection"] = this.database.connection
+  ): Promise<number> {
+    const [row] = await db
+      .select({ year: sql<number | null>`max(${leaveYearRunsTable.year})` })
+      .from(leaveYearRunsTable)
+      .where(isNotNull(leaveYearRunsTable.openedAt));
+    return row?.year ? Number(row.year) : currentIstYear();
+  }
+
+  /** Year shown on dashboards: the current IST year, but never a year that is not open yet. */
+  private async getDisplayLeaveYear(): Promise<number> {
+    return Math.min(currentIstYear(), await this.getOpenLeaveYear());
+  }
+
+  /** Dates in a leave year that has not been opened by its year-end run are refused for everyone. */
+  private async assertDatesInOpenLeaveYear(startDate: Date, endDate: Date) {
+    const openYear = await this.getOpenLeaveYear();
+    if (yearOf(startDate) > openYear || yearOf(endDate) > openYear) {
+      throw new BadRequestException(
+        `Leave for ${openYear + 1} dates opens after the year-end run on 1 Jan ${openYear + 1}. ` +
+          `The last date you can select now is in ${openYear}.`
+      );
+    }
+  }
+
+  /** Last working day of the open leave year (the date picker's limit). */
+  async getLeaveYearInfo(orgId: number) {
+    const openYear = await this.getOpenLeaveYear();
+    const cursor = new Date(Date.UTC(openYear, 11, 31));
+    while (await this.isNonWorkingDay(orgId, cursor)) {
+      cursor.setUTCDate(cursor.getUTCDate() - 1);
+    }
+    return {
+      openYear,
+      currentYear: await this.getDisplayLeaveYear(),
+      lastSelectableDate: this.formatDateKey(cursor),
+    };
+  }
+
+  /** A leave type is usable for a date only if it has a policy for that date's year. */
+  private async assertPolicyForYears(
+    tx: DatabaseService["connection"],
+    orgId: number,
+    leaveType: { id: number; name?: string | null },
+    years: number[]
+  ) {
+    const rows = await tx
+      .select({ year: leavePoliciesTable.year })
+      .from(leavePoliciesTable)
+      .where(
+        and(
+          eq(leavePoliciesTable.leaveTypeId, leaveType.id),
+          eq(leavePoliciesTable.orgId, orgId),
+          inArray(leavePoliciesTable.year, years)
+        )
+      );
+    const found = new Set(rows.map((row) => Number(row.year)));
+    for (const year of years) {
+      if (!found.has(year)) {
+        throw new BadRequestException(
+          `${leaveType.name ?? "This leave type"} is not available for ${year} dates`
+        );
+      }
+    }
+  }
+
+  /**
+   * Hours of a request that fall in the start date's year when it crosses into the next year
+   * (0 within one year). Custom hours cannot be split, and a request may span at most two years.
+   */
+  private async computePriorYearHours(
+    orgId: number,
+    startDate: Date,
+    endDate: Date,
+    durationType: "half_day" | "full_day" | "custom",
+    requestedHours: number
+  ): Promise<number> {
+    const startYear = yearOf(startDate);
+    const endYear = yearOf(endDate);
+    if (startYear === endYear) {
+      return 0;
+    }
+    if (endYear - startYear > 1) {
+      throw new BadRequestException("A leave request cannot span more than two years");
+    }
+    if (durationType === "custom") {
+      throw new BadRequestException(
+        `Custom hours cannot span two leave years. Apply separately for ${startYear} and ${endYear} dates.`
+      );
+    }
+    const { workingDays } = await this.calculateWorkingHours(
+      orgId,
+      startDate,
+      new Date(Date.UTC(startYear, 11, 31))
+    );
+    const perDay = durationType === "half_day" ? HALF_DAY_HOURS : HOURS_PER_WORKING_DAY;
+    return Math.min(requestedHours, workingDays * perDay);
+  }
+
+  /** Check every year part of a new request has enough balance; returns the parts. */
+  private async assertRequestBalance(
+    tx: DatabaseService["connection"],
+    userId: number,
+    leaveTypeId: number,
+    parts: { year: number | null; hours: number }[],
+    insufficientMessage: string
+  ) {
+    for (const part of parts) {
+      const snapshot = await this.fetchLeaveBalanceSnapshot(tx, userId, leaveTypeId, part.year);
+      if (snapshot.balanceHours <= 0 || snapshot.balanceHours < part.hours) {
+        throw new BadRequestException(
+          parts.length > 1 && part.year !== null
+            ? `${insufficientMessage} (${part.year})`
+            : insufficientMessage
+        );
+      }
+    }
+  }
+
+  /**
+   * After the year-end run carried last year's Casual Leave forward, that CL cannot be
+   * rejected or cancelled until 07:00 IST on 26 Jan (close of the salary cycle).
+   */
+  private async isCasualLeaveLocked(
+    tx: DatabaseService["connection"],
+    request: { leaveTypeCode?: string | null; startDate: Date | string },
+    now: Date = new Date()
+  ): Promise<boolean> {
+    if (request.leaveTypeCode !== CASUAL_LEAVE_CODE) {
+      return false;
+    }
+    const leaveYear = yearOf(request.startDate);
+    const [nextYear] = await tx
+      .select({ openedAt: leaveYearRunsTable.openedAt })
+      .from(leaveYearRunsTable)
+      .where(eq(leaveYearRunsTable.year, leaveYear + 1))
+      .limit(1);
+    return isCasualLockActive(now, leaveYear, nextYear?.openedAt ?? null);
+  }
+
+  private async assertCasualLeaveNotLocked(
+    tx: DatabaseService["connection"],
+    request: { leaveTypeCode?: string | null; startDate: Date | string }
+  ) {
+    if (await this.isCasualLeaveLocked(tx, request)) {
+      const leaveYear = yearOf(request.startDate);
+      throw new BadRequestException(
+        `Casual Leave for ${leaveYear} cannot be rejected or cancelled until 07:00 IST on 26 Jan ${leaveYear + 1}, ` +
+          `because its balance has already been carried forward.`
+      );
+    }
+  }
+
+  /** Leave types that cannot be applied for during the notice period. */
+  private async isNoticeRestrictedLeaveType(leaveTypeId: number): Promise<boolean> {
+    const [type] = await this.database.connection
+      .select({ code: leaveTypesTable.code })
+      .from(leaveTypesTable)
+      .where(eq(leaveTypesTable.id, leaveTypeId))
+      .limit(1);
+    return Boolean(type && NOTICE_RESTRICTED_LEAVE_CODES.has(type.code));
+  }
+
+  /** Per-year display names (e.g. WL in 2027 = "Wellness/Casual Leave"), keyed by `${typeId}:${year}`. */
+  private async getLeaveTypeDisplayNames(
+    db: DatabaseService["connection"] = this.database.connection
+  ): Promise<Map<string, string>> {
+    const rows = await db
+      .select({
+        leaveTypeId: leavePoliciesTable.leaveTypeId,
+        year: leavePoliciesTable.year,
+        displayName: leavePoliciesTable.displayName,
+      })
+      .from(leavePoliciesTable)
+      .where(isNotNull(leavePoliciesTable.displayName));
+    return new Map(rows.map((row) => [`${row.leaveTypeId}:${row.year}`, row.displayName as string]));
+  }
+
+  /** Name of a leave type for the year of a leave date. */
+  private async leaveTypeLabel(
+    leaveTypeId: number,
+    name: string | null | undefined,
+    date: Date | string,
+    db: DatabaseService["connection"] = this.database.connection
+  ): Promise<string> {
+    const names = await this.getLeaveTypeDisplayNames(db);
+    return names.get(`${leaveTypeId}:${yearOf(date)}`) ?? name ?? "Leave";
   }
 
   private async expireGrantedCompOffForUserIfNeeded(
@@ -5286,7 +5646,7 @@ export class LeavesService {
     let snapshot = await this.fetchLeaveBalanceSnapshot(
       tx,
       userId,
-      leaveTypeId
+      leaveTypeId, null
     );
 
     for (const credit of credits) {
@@ -5341,10 +5701,8 @@ export class LeavesService {
 
   private getCompOffExpiryDays(workDate: Date | string): number {
     const normalizedWorkDate = this.normalizeDateUTC(new Date(workDate));
-    const workDateKey = this.formatDateKey(normalizedWorkDate);
-    return workDateKey < COMP_OFF_60_DAYS_EFFECTIVE_DATE
-      ? COMP_OFF_LEGACY_EXPIRY_DAYS
-      : COMP_OFF_EXPIRY_DAYS;
+    // 30 days before 1 Nov 2026, 60 days until 31 Dec 2026, 90 days from 1 Jan 2027 (ST-310/314).
+    return compOffExpiryDays(this.formatDateKey(normalizedWorkDate));
   }
 
   private calculateCompOffExpiryAt(workDate: Date | string): Date {
@@ -5711,7 +6069,8 @@ export class LeavesService {
   private async fetchLeaveBalanceSnapshot(
     tx: DatabaseService["connection"],
     userId: number,
-    leaveTypeId: number
+    leaveTypeId: number,
+    year: number | null
   ): Promise<LeaveBalanceSnapshot> {
     const [row] = await tx
       .select({
@@ -5725,7 +6084,8 @@ export class LeavesService {
       .where(
         and(
           eq(leaveBalancesTable.userId, userId),
-          eq(leaveBalancesTable.leaveTypeId, leaveTypeId)
+          eq(leaveBalancesTable.leaveTypeId, leaveTypeId),
+          this.balanceYearFilter(year)
         )
       )
       .orderBy(desc(leaveBalancesTable.asOfDate))
@@ -5733,7 +6093,9 @@ export class LeavesService {
 
     if (!row) {
       throw new BadRequestException(
-        "Leave balance not found for user and leave type"
+        year === null
+          ? "Leave balance not found for user and leave type"
+          : `Leave balance not found for user and leave type for ${year}`
       );
     }
 
@@ -5771,12 +6133,14 @@ export class LeavesService {
     tx: DatabaseService["connection"],
     userId: number,
     leaveTypeId: number,
+    year: number | null,
     deltas: LeaveBalanceDelta
   ): Promise<LeaveBalanceSnapshot> {
     const snapshot = await this.fetchLeaveBalanceSnapshot(
       tx,
       userId,
-      leaveTypeId
+      leaveTypeId,
+      year
     );
     return this.updateLeaveBalanceFromSnapshot(tx, snapshot, deltas);
   }
@@ -5917,6 +6281,7 @@ export class LeavesService {
         startDate: leaveRequestsTable.startDate,
         endDate: leaveRequestsTable.endDate,
         hours: leaveRequestsTable.hours,
+        priorYearHours: leaveRequestsTable.priorYearHours,
         state: leaveRequestsTable.state,
         dateOfExit: usersTable.dateOfExit,
         email: usersTable.email,
@@ -5939,10 +6304,9 @@ export class LeavesService {
     let skippedCount = 0;
     const failures: string[] = [];
 
-    // 2. Filter in-memory using timezone-safe comparison
-    const todayStr = getYYYYMMDD(new Date());
-    const restrictedLeaveTypeIds = [2, 13, 14, 15, 10, 1]; // CL (2), L&D (13), VS (14), VCL (15), Wedding (10), EL (1)
-
+    // 2. Filter in-memory using timezone-safe comparison.
+    // ST-314: leave already applied in the notice period is no longer auto-rejected
+    // (new restricted applications are blocked at apply time); only leave past the exit date is cleaned up.
     const leavesToProcess: typeof expiredLeaves = [];
     for (const leave of expiredLeaves) {
       const startDateStr = getYYYYMMDD(new Date(leave.startDate));
@@ -5950,21 +6314,9 @@ export class LeavesService {
       const exitDateStr = getYYYYMMDD(leave.dateOfExit!);
       const isPastExit = startDateStr > exitDateStr || endDateStr > exitDateStr;
 
-      // Check notice period eligibility
-      const exitDate = new Date(exitDateStr + 'T00:00:00Z');
-      const noticeStartDate = new Date(exitDate.getTime() - 30 * 24 * 60 * 60 * 1000);
-      const noticeStartStr = getYYYYMMDD(noticeStartDate);
-      const isCurrentlyInNoticePeriod = todayStr >= noticeStartStr && todayStr <= exitDateStr;
-      
-      const overlapsNoticePeriod = startDateStr >= noticeStartStr || endDateStr >= noticeStartStr;
-      const isRestrictedType = restrictedLeaveTypeIds.includes(leave.leaveTypeId);
-
-      const isRestrictedInNotice = isCurrentlyInNoticePeriod && overlapsNoticePeriod && isRestrictedType;
-
-      if (isPastExit || isRestrictedInNotice) {
-        (leave as any).autoCancelReason = isPastExit
-          ? `Automated cleanup: leave range falls beyond Date of Exit (${exitDateStr})`
-          : `Automated cleanup: restricted leave type is not allowed during notice period (notice started: ${noticeStartStr})`;
+      // Carried-forward CL is left alone until the lock ends; a later run cleans it up.
+      if (isPastExit && !(await this.isCasualLeaveLocked(db, leave, now))) {
+        (leave as any).autoCancelReason = `Automated cleanup: leave range falls beyond Date of Exit (${exitDateStr})`;
         leavesToProcess.push(leave);
       } else {
         skippedCount++;
@@ -6011,15 +6363,15 @@ export class LeavesService {
 
           if (shouldAdjustBalance) {
             if (previousState === 'pending') {
-              await this.adjustLeaveBalance(tx, leave.userId, leave.leaveTypeId, {
-                pendingHours: -requestedHours,
-                balanceHours: requestedHours,
-              });
+              await this.adjustRequestBalance(tx, leave, (hours) => ({
+                pendingHours: -hours,
+                balanceHours: hours,
+              }));
             } else if (previousState === 'approved') {
-              await this.adjustLeaveBalance(tx, leave.userId, leave.leaveTypeId, {
-                bookedHours: -requestedHours,
-                balanceHours: requestedHours,
-              });
+              await this.adjustRequestBalance(tx, leave, (hours) => ({
+                bookedHours: -hours,
+                balanceHours: hours,
+              }));
             }
           }
 
@@ -6105,6 +6457,15 @@ export class LeavesService {
     );
   }
 
+  private isVipassanaSevaLeaveType(leaveType: {
+    code?: string | null;
+    name?: string | null;
+  }): boolean {
+    const code = this.normalizeLeaveTypeLabel(leaveType.code);
+    const name = this.normalizeLeaveTypeLabel(leaveType.name);
+    return code === "vs" || code === "vipassana seva" || name.startsWith("vipassana seva");
+  }
+
   private isSpecialLeaveNotificationType(leaveType: {
     code?: string | null;
     name?: string | null;
@@ -6117,7 +6478,9 @@ export class LeavesService {
       combined.includes("maternity") ||
       combined.includes("parental") ||
       combined.includes("adoption") ||
-      combined.includes("srs")
+      combined.includes("srs") ||
+      combined.includes("tubectomy") ||
+      combined.includes("surrogate")
     );
   }
 
