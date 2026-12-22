@@ -1,5 +1,5 @@
-import { ApiProperty } from "@nestjs/swagger";
-import { IsInt, IsNumber, Max, Min } from "class-validator";
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+import { IsInt, IsNumber, IsOptional, Max, Min } from "class-validator";
 
 export class UpdateAllocatedLeaveDto {
   @ApiProperty({
@@ -22,4 +22,14 @@ export class UpdateAllocatedLeaveDto {
   @Min(0)
   @Max(9999.99)
   allocatedHours!: number;
+
+  @ApiPropertyOptional({
+    description: "Leave year of the allocation (defaults to the open leave year)",
+    example: 2027,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(2026)
+  @Max(2100)
+  year?: number;
 }

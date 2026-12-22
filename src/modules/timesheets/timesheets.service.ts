@@ -3238,11 +3238,13 @@ export class TimesheetsService {
     const code = (leaveTypeCode ?? '').toLowerCase();
     const name = (leaveTypeName ?? '').toLowerCase();
 
-    const earnLeaveCodes = new Set(['casual', 'casual_leave', 'wellness', 'wellness_leave']);
+    // Privilege Leave (from 2027) counts as earned leave too.
+    const earnLeaveCodes = new Set(['casual', 'casual_leave', 'wellness', 'wellness_leave', 'prl']);
     return (
       earnLeaveCodes.has(code) ||
       name.includes('casual') ||
-      name.includes('wellness')
+      name.includes('wellness') ||
+      name.includes('privilege')
     );
   }
 

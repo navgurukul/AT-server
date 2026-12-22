@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "build": "nest build",
+    "test": "node --test -r ts-node/register test/*.test.ts",
     "start": "node dist/main.js",
     "dev": "nest start --watch",
     "start:dev": "nest start --watch",

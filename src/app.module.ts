@@ -6,6 +6,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { envValidationSchema } from './config/env.validation';
 import { PermissionsGuard } from './common/guards/permissions.guard';
+import { MaintenanceGuard } from './common/maintenance/maintenance';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { DatabaseModule } from './database/database.module';
 import { AdminModule } from './modules/admin/admin.module';
@@ -60,6 +61,11 @@ import { LeaveAllocationModule } from './modules/leave-allocation/leave-allocati
   controllers: [AppController],
   providers: [
     AppService,
+    // First, so every request (authenticated or not) gets 503 during the leave year-end run.
+    {
+      provide: APP_GUARD,
+      useClass: MaintenanceGuard,
+    },
     {
       provide: APP_GUARD,
       useClass: JwtAuthGuard,
