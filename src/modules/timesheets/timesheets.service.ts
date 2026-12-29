@@ -1068,7 +1068,8 @@ export class TimesheetsService {
 
   /**
    * Posts are queued on saving and sent at 9 AM. After an edit, rebuild the waiting ones from the
-   * entries as they are now, so the channel does not get the old text or the wrong project.
+   * entries as they are now, so the channel does not get the old text or the wrong project. If the
+   * post has already gone out, the channel does not get a second one.
    */
   private async requeueTimesheetPosts(
     orgId: number,
@@ -1077,9 +1078,7 @@ export class TimesheetsService {
     isOwnEdit: boolean,
   ) {
     const db = this.database.connection;
-    // People can edit their own entries only until 7 AM. An admin can edit much older days, whose
-    // posts must not go out a second time.
-    let waiting = isOwnEdit;
+    let waiting = false;
     for (const { projectId, workDate } of edited) {
       if (projectId === null) {
         continue;
@@ -1087,7 +1086,12 @@ export class TimesheetsService {
       const removed = await this.deletePendingTimesheetNotifications(db, orgId, userId, projectId, workDate);
       waiting = waiting || removed > 0;
       if (!waiting) {
-        continue;
+        // The post has gone out, or there never was one. Only a person's own edit can still queue a
+        // first post, because an admin can edit days from long ago.
+        const days = edited.filter((entry) => entry.projectId === projectId).map((entry) => entry.workDate);
+        if (!isOwnEdit || (await this.isTimesheetPosted(orgId, userId, projectId, days))) {
+          continue;
+        }
       }
 
       const entries = await db
@@ -3557,6 +3561,28 @@ export class TimesheetsService {
     return removed.length;
   }
 
+  /** Whether a project's channel already got this person's post for any of these days. */
+  private async isTimesheetPosted(orgId: number, userId: number, projectId: number, workDates: Date[]) {
+    const sent = await this.database.connection
+      .select({ id: notificationsTable.id })
+      .from(notificationsTable)
+      .where(
+        and(
+          eq(notificationsTable.orgId, orgId),
+          eq(notificationsTable.template, 'timesheet_entry'),
+          eq(notificationsTable.state, 'sent'),
+          eq(sql<string>`${notificationsTable.payload}->>'userId'`, userId.toString()),
+          eq(sql<string>`${notificationsTable.payload}->>'projectId'`, projectId.toString()),
+          inArray(
+            sql<string>`${notificationsTable.payload}->>'workDate'`,
+            workDates.map((workDate) => workDate.toISOString()),
+          ),
+        ),
+      )
+      .limit(1);
+    return sent.length > 0;
+  }
+
   private async enqueueSlackNotification(
     orgId: number,
     channelId: string,
@@ -4446,12 +4472,18 @@ export class TimesheetsService {
     const moved =
       before.projectId !== after.projectId ||
       before.workDate.getTime() !== after.workDate.getTime();
-    await this.requeueTimesheetPosts(
-      orgId,
-      targetUserId,
-      moved ? [before, after] : [after],
-      Boolean(isSelfAction),
-    );
+    try {
+      await this.requeueTimesheetPosts(
+        orgId,
+        targetUserId,
+        moved ? [before, after] : [after],
+        Boolean(isSelfAction),
+      );
+    } catch (error: any) {
+      // A database error repeats the descriptions it was saving, so only its cause is logged.
+      const { message } = error.cause ?? error;
+      this.logger.warn(`Channel posts not updated for user ${targetUserId} after an edit: ${message}`);
+    }
 
     return updatedEntry;
   }

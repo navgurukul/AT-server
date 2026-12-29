@@ -184,9 +184,9 @@ export function createTrackerServer(
       title: 'Correct an entry',
       description:
         "Changes the project, hours or description of one entry in the person's tracker, replacing " +
-        'what was there. Works only while the entry has can_edit true in get_my_tracker. The next ' +
-        '9 AM post in the project channel shows the corrected entry. Show the person the change ' +
-        'first, and call this only after they say yes.',
+        'what was there. Works only while the entry has can_edit true in get_my_tracker. The 9 AM ' +
+        'post in the project channel shows the corrected entry, unless it has already gone out. ' +
+        'Show the person the change first, and call this only after they say yes.',
       inputSchema: z
         .object({
           entry_id: z
