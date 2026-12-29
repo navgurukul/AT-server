@@ -37,8 +37,8 @@ It cannot see or change anyone else's tracker, see pay, apply for leave, delete 
 rights. Admins get no extra rights through Claude.
 
 The website's rules apply: half-hour steps, 12 hours a day, the last 3 working days, lifelines, leave
-days and the 7 AM cut-off. Saving also posts to the project's Slack or Discord channel, as usual. Two
-extra checks protect people:
+days and the 7 AM cut-off. The project's Slack or Discord channel gets its usual post at 9 AM, with any
+correction made before then. Two extra checks protect people:
 
 - Claude has to say how many hours the day already has. If that is out of date, nothing is saved, so the
   same work is not added twice.

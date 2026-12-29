@@ -252,7 +252,7 @@ export class TrackerService {
         input.project_id !== entry.project_id
       ) {
         await this.requireActiveProjects(user, [input.project_id]);
-        // Two entries for one project would be merged wrongly the next time hours are added.
+        // STUB keeps one entry per project and day, and its Ad-hoc limit counts on that.
         if (day.entries.some((e) => e.project_id === input.project_id)) {
           throw new BadRequestException(
             'Nothing was changed. This day already has an entry for that project.',

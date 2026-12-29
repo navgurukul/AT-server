@@ -11,13 +11,13 @@ export class CallLimiter {
     private readonly windowMs: number,
   ) {}
 
-  allow(userId: number, now = Date.now()): boolean {
+  allow(userId: number, calls = 1, now = Date.now()): boolean {
     const recent = (this.calls.get(userId) ?? []).filter(
       (time) => now - time < this.windowMs,
     );
-    const allowed = recent.length < this.limit;
+    const allowed = recent.length + calls <= this.limit;
     if (allowed) {
-      recent.push(now);
+      recent.push(...Array<number>(calls).fill(now));
     }
     this.calls.set(userId, recent);
     return allowed;

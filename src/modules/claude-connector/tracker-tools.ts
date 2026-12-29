@@ -17,7 +17,7 @@ To fill a day:
 4. Show a draft with the date, project, hours and description of each entry and the day's total, and say which hours are estimates.
 5. Call save_tracker_day after the person says yes to that draft. Then tell them what was saved.
 
-Colleagues read the descriptions, because STUB posts each one in the project's Slack or Discord channel. Write one or two plain sentences about the work. Leave out health, pay, hiring and other personal matters, names of students or donors, passwords and private links.`;
+Colleagues read the descriptions, because at 9 AM India time STUB posts each one in the project's Slack or Discord channel. Write one or two plain sentences about the work. Leave out health, pay, hiring and other personal matters, names of students or donors, passwords and private links.`;
 
 const projectId = z
   .number()
@@ -32,7 +32,8 @@ const hours = z
   .describe('Hours spent, in steps of half an hour.');
 const description = z
   .string()
-  .trim()
+  // Postgres cannot store \0. STUB joins a day's descriptions with commas, so no full stop at the end.
+  .overwrite((text) => text.split('\0').join('').trim().replace(/\.+$/, ''))
   .min(10)
   .max(1000)
   .describe(
@@ -74,10 +75,7 @@ export function createTrackerServer(
       if (refused) {
         log(`refused (${error.getStatus()})`);
       } else {
-        logger.error(
-          `${tool} user=${user.id} failed`,
-          error instanceof Error ? error.stack : String(error),
-        );
+        logger.error(`${tool} user=${user.id} failed`, describeFault(error));
       }
       const text = refused
         ? error.message
@@ -137,12 +135,13 @@ export function createTrackerServer(
     {
       title: 'Save hours for a day',
       description:
-        "Adds hours to one day of the person's tracker and posts each description in that project's " +
-        'Slack or Discord channel. First show the person the exact entries and the total, and call ' +
-        'this only after they say yes to them. Hours are added to what the day already has; nothing ' +
-        'is replaced, and the person cannot delete entries, so do not repeat a save. Only log work ' +
-        'the person told you about or that you can see in their tools. Work on a weekly off or ' +
-        'holiday can earn comp-off, so log it only if the person says they worked that day.',
+        "Adds hours to one day of the person's tracker. At 9 AM STUB posts each description in that " +
+        "project's Slack or Discord channel. First show the person the exact entries and the total, " +
+        'and call this only after they say yes to them. Hours are added to what the day already ' +
+        'has; nothing is replaced, and the person cannot delete entries, so do not repeat a save. ' +
+        'Only log work the person told you about or that you can see in their tools. Work on a ' +
+        'weekly off or holiday can earn comp-off, so log it only if the person says they worked ' +
+        'that day.',
       inputSchema: z.object({
         date: z
           .string()
@@ -185,9 +184,9 @@ export function createTrackerServer(
       title: 'Correct an entry',
       description:
         "Changes the project, hours or description of one entry in the person's tracker, replacing " +
-        'what was there. Works only while the entry has can_edit true in get_my_tracker. The post ' +
-        'already made in the project channel does not change. Show the person the change first, and ' +
-        'call this only after they say yes.',
+        'what was there. Works only while the entry has can_edit true in get_my_tracker. The next ' +
+        '9 AM post in the project channel shows the corrected entry. Show the person the change ' +
+        'first, and call this only after they say yes.',
       inputSchema: z
         .object({
           entry_id: z
@@ -239,4 +238,15 @@ export function createTrackerServer(
   );
 
   return server;
+}
+
+/** What failed and where. A database error repeats the values it was saving, so those are left out. */
+export function describeFault(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return 'unknown error';
+  }
+  const { cause } = error as { cause?: unknown };
+  const reason = cause instanceof Error ? cause.message : '';
+  const place = error.stack?.replace(error.message, () => reason) ?? reason;
+  return `${error.message.split('\nparams:')[0]}\n${place}`;
 }

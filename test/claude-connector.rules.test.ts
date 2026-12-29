@@ -12,6 +12,8 @@ import {
   isAllowedClient,
   isAllowedOrigin,
 } from '../src/modules/claude-connector/connector.config';
+import { CallLimiter } from '../src/modules/claude-connector/call-limiter';
+import { describeFault } from '../src/modules/claude-connector/tracker-tools';
 
 const cycle: CycleFacts = {
   today: '2027-01-07',
@@ -180,4 +182,29 @@ test('only Claude may ask, and only Claude pages may call from a browser', () =>
   assert.equal(isAllowedOrigin('http://localhost:6274'), true);
   assert.equal(isAllowedOrigin('https://evil.example'), false);
   assert.equal(isAllowedOrigin('null'), false);
+});
+
+test('the limit counts every call, also when several come in one request', () => {
+  const limiter = new CallLimiter(5, 1000);
+  assert.equal(limiter.allow(1, 3, 0), true);
+  assert.equal(limiter.allow(1, 3, 10), false);
+  assert.equal(limiter.allow(1, 2, 20), true);
+  assert.equal(limiter.allow(1, 1, 30), false);
+  assert.equal(limiter.allow(2, 5, 30), true);
+  assert.equal(limiter.allow(1, 3, 1000), true);
+});
+
+test('a fault is logged with its reason and place, without what was being saved', () => {
+  const fault = Object.assign(
+    new Error(
+      'Failed query: insert into "entries" values ($1, $2)\nparams: 7.5,Private text\n    at the hospital',
+    ),
+    { cause: new Error('value too long') },
+  );
+  const logged = describeFault(fault);
+
+  assert.match(logged, /insert into "entries"/);
+  assert.match(logged, /value too long/);
+  assert.match(logged, /\n\s+at .*rules\.test/);
+  assert.doesNotMatch(logged, /Private|hospital|7\.5/);
 });

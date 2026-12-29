@@ -74,7 +74,9 @@ export class McpController {
         .json({ error: token ? 'invalid_token' : 'sign_in_required' });
     }
 
-    if (!this.calls.allow(session.user.id)) {
+    // Older versions of the protocol allow several calls in one request.
+    const calls = Array.isArray(req.body) ? req.body.length || 1 : 1;
+    if (!this.calls.allow(session.user.id, calls)) {
       return res
         .status(429)
         .set('Retry-After', '60')
