@@ -1,0 +1,472 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { and, asc, eq, inArray } from 'drizzle-orm';
+
+import { AuthenticatedUser } from '../../common/types/authenticated-user.interface';
+import { SalaryCycleUtil } from '../../common/utils/salary-cycle.util';
+import { DatabaseService } from '../../database/database.service';
+import { departmentsTable, projectsTable, usersTable } from '../../db/schema';
+import {
+  getHourInIST,
+  getTodayInIST,
+  TimesheetsService,
+} from '../timesheets/timesheets.service';
+import { CallLimiter } from './call-limiter';
+import { ConnectorConfig } from './connector.config';
+import {
+  AD_HOC_PROJECT,
+  businessDay,
+  CycleFacts,
+  dayStatus,
+  earliestOpenDay,
+  isLocked,
+  MAX_AD_HOC_HOURS,
+  roundHours,
+} from './tracker.rules';
+
+type Dashboard = Awaited<ReturnType<TimesheetsService['getMonthlyDashboard']>>;
+type DashboardDay = Dashboard['days'][number];
+
+const HOUR_MS = 60 * 60 * 1000;
+const MAX_CHANGES_PER_HOUR = 60;
+const RECENT_PROJECTS = 10;
+
+export interface SaveDayInput {
+  date: string;
+  hours_already_logged: number;
+  entries: { project_id: number; hours: number; description: string }[];
+  use_lifeline?: boolean;
+}
+
+export interface CorrectEntryInput {
+  entry_id: number;
+  project_id?: number;
+  hours?: number;
+  description?: string;
+}
+
+/**
+ * What Claude can do with a person's tracker. Everything is read and saved through
+ * TimesheetsService, always as the signed-in person, so the website's rules, lifelines, comp-off
+ * and channel posts all apply. Admins get no extra rights here.
+ */
+@Injectable()
+export class TrackerService {
+  private readonly changes = new CallLimiter(MAX_CHANGES_PER_HOUR, HOUR_MS);
+  private readonly lastChange = new Map<number, Promise<unknown>>();
+
+  constructor(
+    private readonly timesheets: TimesheetsService,
+    private readonly database: DatabaseService,
+    private readonly config: ConnectorConfig,
+  ) {}
+
+  async getTracker(user: AuthenticatedUser, cycle: 'current' | 'previous') {
+    this.requirePermission(user, ['timesheet:view', 'timesheet:view:self']);
+
+    if (cycle === 'previous') {
+      const { period, days } = await this.loadPreviousCycle(user);
+      return {
+        salary_cycle: period.cycleLabel,
+        days: days.map((day) => this.describe(day)),
+      };
+    }
+
+    const { facts, label, lifelinesPerCycle, dateOfJoining, days } =
+      await this.loadCurrentCycle(user);
+    const empty = days.filter(
+      (day) =>
+        day.kind === 'working day' &&
+        day.logged_hours === 0 &&
+        !day.leave?.startsWith('full day') &&
+        day.date <= facts.today &&
+        day.date >= (dateOfJoining ?? ''),
+    );
+    return {
+      name: user.name,
+      today: facts.today,
+      weekday: weekday(facts.today),
+      salary_cycle: label,
+      lifelines_left: facts.lifelinesLeft,
+      lifelines_per_cycle: lifelinesPerCycle,
+      days_to_fill: empty
+        .filter((day) => day.can_add_hours)
+        .map((day) => day.date),
+      days_missed: empty
+        .filter((day) => !day.can_add_hours)
+        .map((day) => day.date),
+      days: days.filter((day) => day.date <= facts.today),
+    };
+  }
+
+  async listProjects(user: AuthenticatedUser, search = '') {
+    this.requirePermission(user, ['project:view']);
+
+    const now = new Date();
+    const [active, current, previous] = await Promise.all([
+      this.database.connection
+        .select({
+          project_id: projectsTable.id,
+          name: projectsTable.name,
+          department: departmentsTable.name,
+        })
+        .from(projectsTable)
+        .leftJoin(
+          departmentsTable,
+          eq(departmentsTable.id, projectsTable.departmentId),
+        )
+        .where(
+          and(
+            eq(projectsTable.orgId, user.orgId),
+            eq(projectsTable.status, 'active'),
+          ),
+        )
+        .orderBy(asc(projectsTable.name)),
+      this.loadDashboard(user, SalaryCycleUtil.getCurrentSalaryCycle(now)),
+      this.loadPreviousCycle(user),
+    ]);
+
+    const projects = active.map((project) => ({
+      ...project,
+      ...(project.name === AD_HOC_PROJECT && {
+        most_hours_per_day: MAX_AD_HOC_HOURS,
+      }),
+    }));
+
+    const hours = new Map<number, number>();
+    for (const day of [...previous.days, ...current.days]) {
+      for (const entry of day.timesheet?.entries ?? []) {
+        const id = entry.projectId ?? 0;
+        hours.set(id, roundHours((hours.get(id) ?? 0) + entry.hours));
+      }
+    }
+    const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+    return {
+      recently_used: projects
+        .filter((project) => hours.has(project.project_id))
+        .map((project) => ({
+          ...project,
+          hours_in_last_two_cycles: hours.get(project.project_id) ?? 0,
+        }))
+        .sort((a, b) => b.hours_in_last_two_cycles - a.hours_in_last_two_cycles)
+        .slice(0, RECENT_PROJECTS),
+      projects: projects.filter((project) => {
+        const text = `${project.name} ${project.department}`.toLowerCase();
+        return words.every((word) => text.includes(word));
+      }),
+    };
+  }
+
+  saveDay(user: AuthenticatedUser, input: SaveDayInput) {
+    this.requirePermission(user, ['timesheet:edit:self']);
+
+    return this.oneAtATime(user.id, async () => {
+      const now = new Date();
+      const { days, facts } = await this.loadCurrentCycle(user, now);
+      const day = days.find(({ date }) => date === input.date);
+      if (!day) {
+        throw new BadRequestException(
+          'Nothing was saved. This day is outside the current salary cycle.',
+        );
+      }
+      if (roundHours(input.hours_already_logged) !== day.logged_hours) {
+        throw new ConflictException(
+          `Nothing was saved. ${day.date} has ${day.logged_hours} hours logged, not ` +
+            `${input.hours_already_logged}. This work may be saved already. The day now has: ` +
+            JSON.stringify(day.entries),
+        );
+      }
+      if (!day.can_add_hours) {
+        throw new BadRequestException(`Nothing was saved. ${day.why_not}`);
+      }
+      const hours = roundHours(
+        input.entries.reduce((sum, entry) => sum + entry.hours, 0),
+      );
+      if (hours > day.most_hours_to_add) {
+        throw new BadRequestException(
+          `Nothing was saved. These entries add ${hours} hours, and ${day.date} can take ` +
+            `${day.most_hours_to_add} more.`,
+        );
+      }
+      await this.requireActiveProjects(
+        user,
+        input.entries.map((entry) => entry.project_id),
+      );
+      if (day.uses_lifeline && !input.use_lifeline) {
+        throw new BadRequestException(
+          `Nothing was saved. ${day.date} is a past day, so saving it uses 1 of the ` +
+            `${facts.lifelinesLeft} lifelines left in this salary cycle. Ask the person, and if ` +
+            'they agree call this again with use_lifeline set to true.',
+        );
+      }
+
+      this.countChange(user);
+      await this.timesheets.createOrUpsert(
+        {
+          workDate: input.date,
+          entries: input.entries.map((entry) => ({
+            projectId: entry.project_id,
+            hours: entry.hours,
+            taskDescription: entry.description,
+          })),
+        },
+        user.id,
+        user.orgId,
+        { now },
+      );
+      return this.savedDay(user, input.date);
+    });
+  }
+
+  correctEntry(user: AuthenticatedUser, input: CorrectEntryInput) {
+    this.requirePermission(user, ['timesheet:edit:self']);
+
+    return this.oneAtATime(user.id, async () => {
+      const { days } = await this.loadCurrentCycle(user);
+      const day = days.find(({ entries }) =>
+        entries.some((entry) => entry.entry_id === input.entry_id),
+      );
+      const entry = day?.entries.find(
+        ({ entry_id }) => entry_id === input.entry_id,
+      );
+      if (!day || !entry) {
+        throw new NotFoundException(
+          'Nothing was changed. This entry is not in your tracker for the current salary cycle.',
+        );
+      }
+      if (!entry.can_edit) {
+        throw new BadRequestException(
+          'Nothing was changed. An entry can be corrected only until 7 AM on the day after it ' +
+            'was saved. For older entries, ask an admin.',
+        );
+      }
+      if (
+        input.project_id !== undefined &&
+        input.project_id !== entry.project_id
+      ) {
+        await this.requireActiveProjects(user, [input.project_id]);
+        // Two entries for one project would be merged wrongly the next time hours are added.
+        if (day.entries.some((e) => e.project_id === input.project_id)) {
+          throw new BadRequestException(
+            'Nothing was changed. This day already has an entry for that project.',
+          );
+        }
+      }
+
+      this.countChange(user);
+      await this.timesheets.updateTimesheetEntry(
+        input.entry_id,
+        user.id,
+        {
+          projectId: input.project_id,
+          hours: input.hours,
+          activities: input.description,
+        },
+        user.orgId,
+        user,
+      );
+      return this.savedDay(user, day.date);
+    });
+  }
+
+  private async savedDay(user: AuthenticatedUser, date: string) {
+    const { days, facts } = await this.loadCurrentCycle(user);
+    return {
+      saved: true,
+      day: days.find((day) => day.date === date),
+      lifelines_left: facts.lifelinesLeft,
+      see_it_in_stub: `${this.config.siteUrl}/?date=${date}`,
+    };
+  }
+
+  private async loadCurrentCycle(user: AuthenticatedUser, now = new Date()) {
+    const [dashboard, lifelines, [person]] = await Promise.all([
+      this.loadDashboard(user, SalaryCycleUtil.getCurrentSalaryCycle(now)),
+      this.timesheets.getCurrentCycleBackfill({
+        orgId: user.orgId,
+        userId: user.id,
+      }),
+      this.database.connection
+        .select({
+          dateOfJoining: usersTable.dateOfJoining,
+          dateOfExit: usersTable.dateOfExit,
+        })
+        .from(usersTable)
+        .where(eq(usersTable.id, user.id)),
+    ]);
+
+    const facts: CycleFacts = {
+      today: businessDay(getTodayInIST(now), getHourInIST(now)),
+      start: dashboard.period.start,
+      end: dashboard.period.end,
+      lifelinesLeft: lifelines.remaining,
+      dateOfExit: person?.dateOfExit ?? null,
+    };
+    const earliest = earliestOpenDay(dashboard.days, facts.today);
+    return {
+      facts,
+      label: dashboard.period.cycleLabel,
+      lifelinesPerCycle: lifelines.limit,
+      dateOfJoining: person?.dateOfJoining ?? null,
+      days: dashboard.days.map((day) => {
+        const editable =
+          day.timesheet !== null &&
+          this.timesheets.isTimesheetEditable(
+            new Date(day.date),
+            day.timesheet.createdAt,
+            now,
+          );
+        return {
+          ...this.describe(
+            day,
+            editable && !isLocked(day.timesheet?.state ?? ''),
+          ),
+          ...dayStatus(
+            {
+              date: day.date,
+              isWorkingDay: day.isWorkingDay,
+              sheet: day.timesheet && {
+                state: day.timesheet.state,
+                hours: day.timesheet.totalHours,
+                editable,
+              },
+              leave: activeLeave(day)?.duration ?? null,
+            },
+            facts,
+            earliest,
+          ),
+        };
+      }),
+    };
+  }
+
+  private loadPreviousCycle(user: AuthenticatedUser, now = new Date()) {
+    const { year, month } = SalaryCycleUtil.getCurrentSalaryCycle(now);
+    return this.loadDashboard(
+      user,
+      month === 1 ? { year: year - 1, month: 12 } : { year, month: month - 1 },
+    );
+  }
+
+  private loadDashboard(
+    user: AuthenticatedUser,
+    { year, month }: { year: number; month: number },
+  ) {
+    return this.timesheets.getMonthlyDashboard({
+      userId: user.id,
+      orgId: user.orgId,
+      year,
+      month,
+    });
+  }
+
+  /** One day as Claude sees it. The reason and type of a leave are private, so they stay out. */
+  private describe(day: DashboardDay, canEdit = false) {
+    const leave = activeLeave(day);
+    return {
+      date: day.date,
+      weekday: weekday(day.date),
+      kind: day.isHoliday
+        ? `holiday (${day.holidayName})`
+        : day.isWorkingDay
+          ? 'working day'
+          : 'weekly off',
+      logged_hours: roundHours(day.timesheet?.totalHours ?? 0),
+      entries: (day.timesheet?.entries ?? []).map((entry) => ({
+        entry_id: entry.id,
+        project_id: entry.projectId,
+        project: entry.projectName,
+        hours: entry.hours,
+        description: entry.taskDescription,
+        can_edit: canEdit,
+      })),
+      ...(leave && {
+        leave: `${leave.duration.replace('_', ' ')}, ${leave.state}`,
+      }),
+      ...(day.isLifeline && { lifeline_used: true }),
+    };
+  }
+
+  private async requireActiveProjects(user: AuthenticatedUser, ids: number[]) {
+    const found = await this.database.connection
+      .select({ id: projectsTable.id })
+      .from(projectsTable)
+      .where(
+        and(
+          inArray(projectsTable.id, ids),
+          eq(projectsTable.orgId, user.orgId),
+          eq(projectsTable.status, 'active'),
+        ),
+      );
+    const active = new Set(found.map(({ id }) => id));
+    const missing = ids.filter((id) => !active.has(id));
+    if (missing.length > 0) {
+      throw new BadRequestException(
+        `Nothing was saved. These are not active projects: ${missing.join(', ')}. ` +
+          'Use list_projects to find the right ones.',
+      );
+    }
+  }
+
+  private requirePermission(user: AuthenticatedUser, anyOf: string[]) {
+    if (!anyOf.some((permission) => user.permissions.includes(permission))) {
+      throw new ForbiddenException(
+        'This STUB account does not have permission for that.',
+      );
+    }
+  }
+
+  private countChange(user: AuthenticatedUser) {
+    if (!this.changes.allow(user.id)) {
+      throw new HttpException(
+        `Nothing was saved. The limit is ${MAX_CHANGES_PER_HOUR} changes an hour. Try later.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  /**
+   * A person's changes run one after another, so a call that is sent twice sees what the first one
+   * saved instead of adding the same hours again.
+   * shortcut: held in memory, so it covers one container; use a database lock if the API ever runs
+   * on more than one.
+   */
+  private oneAtATime<T>(userId: number, work: () => Promise<T>): Promise<T> {
+    const previous = this.lastChange.get(userId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(work);
+    this.lastChange.set(userId, current);
+    return current.finally(() => {
+      if (this.lastChange.get(userId) === current) {
+        this.lastChange.delete(userId);
+      }
+    });
+  }
+}
+
+/** Pending leave counts too: STUB refuses hours on a day with a pending full-day leave. */
+function activeLeave(day: DashboardDay) {
+  const active = (day.leaves?.entries ?? []).filter(({ state }) =>
+    ['approved', 'pending'].includes(state),
+  );
+  for (const duration of ['full_day', 'half_day'] as const) {
+    const leave = active.find((entry) => entry.durationType === duration);
+    if (leave) {
+      return { duration, state: leave.state };
+    }
+  }
+  return null;
+}
+
+function weekday(date: string): string {
+  return new Date(date).toLocaleDateString('en-US', {
+    weekday: 'long',
+    timeZone: 'UTC',
+  });
+}

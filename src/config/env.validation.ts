@@ -12,4 +12,11 @@ export const envValidationSchema = Joi.object({
   JWT_REFRESH_SECRET: Joi.string().required(),
   JWT_ACCESS_EXPIRES_IN: Joi.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: Joi.string().default('7d'),
+  // Public addresses for the Claude connector (docs/claude-connector.md). Production needs neither.
+  CLAUDE_CONNECTOR_API_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .default('https://stub-api.navgurukul.org'),
+  CLAUDE_CONNECTOR_SITE_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .default('https://stub.navgurukul.org'),
 });

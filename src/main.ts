@@ -1,4 +1,4 @@
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { INestApplication, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 
@@ -64,7 +64,10 @@ async function bootstrap() {
   app.enableShutdownHooks();
   
   // --- FIX 2: Cleaned up the extra semicolon ---
-  app.setGlobalPrefix('api/v1');
+  app.setGlobalPrefix('api/v1', {
+    // Claude looks for its sign-in details at fixed addresses at the root of the site.
+    exclude: [{ path: '.well-known/(.*)', method: RequestMethod.GET }],
+  });
 
   app.useGlobalPipes(
     new ValidationPipe({

@@ -16,6 +16,7 @@ import { AuditModule } from './modules/audit/audit.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { CalendarModule } from './modules/calendar/calendar.module';
+import { ClaudeConnectorModule } from './modules/claude-connector/claude-connector.module';
 import { CostingModule } from './modules/costing/costing.module';
 import { HolidaysModule } from './modules/holidays/holidays.module';
 import { JobsModule } from './modules/jobs/jobs.module';
@@ -57,6 +58,7 @@ import { LeaveAllocationModule } from './modules/leave-allocation/leave-allocati
     JobsModule,
     DepartmentsModule,
     LeaveAllocationModule,
+    ClaudeConnectorModule,
   ],
   controllers: [AppController],
   providers: [
