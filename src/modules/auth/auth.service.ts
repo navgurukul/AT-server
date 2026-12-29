@@ -469,6 +469,37 @@ export class AuthService {
     }
   }
 
+  /**
+   * The user behind a session that stores only their id (the Claude connector), with the same
+   * access checks as a website request and with roles and permissions as they are right now.
+   */
+  async loadActiveUser(userId: number): Promise<AuthenticatedUser> {
+    const [row] = await this.databaseService.connection
+      .select({ user: usersTable, timezone: orgsTable.timezone })
+      .from(usersTable)
+      .leftJoin(orgsTable, eq(usersTable.orgId, orgsTable.id))
+      .where(eq(usersTable.id, userId));
+
+    if (!row) {
+      throw new UnauthorizedException('User no longer exists');
+    }
+
+    const { user, timezone } = row;
+    validateUserAccess({ ...user, timezone });
+    await this.validateNewUserGracePeriod(user);
+
+    return {
+      id: user.id,
+      orgId: user.orgId,
+      email: user.email,
+      name: user.name,
+      roles: await this.getUserRoles(user.id),
+      permissions: await this.getUserPermissions(user.id),
+      managerId: user.managerId,
+      employeeDepartmentId: user.employeeDepartmentId,
+    };
+  }
+
   async validateNewUserGracePeriod(
     user: {
       id: number;
