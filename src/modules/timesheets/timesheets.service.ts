@@ -86,6 +86,28 @@ function normalizeDate(date: Date) {
   );
 }
 
+/**
+ * A day's hours and text per project. An edit can leave two entries for one project, and a save
+ * replaces every entry of the projects it touches, so both must be counted.
+ */
+export function addUpByProject(
+  entries: {
+    projectId: number | null;
+    hoursDecimal: string | null;
+    taskDescription: string | null;
+  }[],
+) {
+  const byProject = new Map<number | null, { hours: number; description: string }>();
+  for (const { projectId, hoursDecimal, taskDescription } of entries) {
+    const { hours, description } = byProject.get(projectId) ?? { hours: 0, description: '' };
+    byProject.set(projectId, {
+      hours: hours + Number(hoursDecimal),
+      description: [description, taskDescription].filter(Boolean).join(', '),
+    });
+  }
+  return byProject;
+}
+
 export const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
 export function getTodayInIST(now: Date = new Date()): Date {
@@ -658,11 +680,7 @@ export class TimesheetsService {
         );
 
       // Create a map of existing entries by projectId for merging
-      const existingByProjectId = new Map<number | null, typeof existingEntries[0]>();
-      for (const entry of existingEntries) {
-        const key = entry.projectId ?? null;
-        existingByProjectId.set(key, entry);
-      }
+      const existingByProjectId = addUpByProject(existingEntries);
 
       // Merge new entries with existing ones - accumulate hours and descriptions
       entriesToSave = normalizedEntries.map((newEntry) => {
@@ -671,10 +689,10 @@ export class TimesheetsService {
 
         if (existing) {
           // Accumulate hours
-          const mergedHours = newEntry.hours + (Number(existing.hoursDecimal) || 0);
+          const mergedHours = newEntry.hours + existing.hours;
 
           // Merge descriptions: append new descriptions to existing ones
-          let mergedDescription = existing.taskDescription || '';
+          let mergedDescription = existing.description;
           if (newEntry.taskDescription && mergedDescription) {
             // Only add if not already present (case-insensitive)
             if (!mergedDescription.toLowerCase().includes(newEntry.taskDescription.toLowerCase())) {
@@ -971,38 +989,13 @@ export class TimesheetsService {
     this.logger.log(`Processing notifications for ${Object.keys(entriesByProject).length} projects`);
     for (const [pidStr, data] of Object.entries(entriesByProject)) {
       const pid = Number(pidStr);
-      const projectMeta = result.projectChannelMap?.[pid];
-      const channel = projectMeta?.channel ?? null;
-      const discordWebhook = projectMeta?.discordWebhook ?? null;
-
-      this.logger.log(`Project ${pid} (${projectMeta?.name}): Slack=${!!channel}, Discord=${!!discordWebhook}`);
-
-      const notificationPayload = {
-        userId,
-        userName: userInfo?.name ?? `User ${userId}`,
-        userEmail: userInfo?.email ?? null,
-        userSlackId: userInfo?.slackId ?? null,
+      await this.queueTimesheetPosts(
+        orgId,
+        { id: userId, ...userInfo },
         workDate,
-        workDateFormatted: this.formatDateDDMMYYYY(workDate),
-        projectId: pid,
-        projectName: projectMeta?.name ?? null,
-        hours: data.hours,
-        description: data.descriptions.join("; "),
-      };
-
-      // Send Slack notification if configured
-      if (channel) {
-        await this.deletePendingTimesheetNotifications(db, orgId, userId, pid, workDate, 'slack');
-        this.logger.debug(`Enqueueing Slack notification for project ${projectMeta?.name} (ID: ${pid})`);
-        await this.enqueueSlackNotification(orgId, channel, 'timesheet_entry', notificationPayload);
-      }
-
-      // Send Discord notification if configured
-      if (discordWebhook) {
-        await this.deletePendingTimesheetNotifications(db, orgId, userId, pid, workDate, 'discord');
-        this.logger.debug(`Enqueueing Discord notification for project ${projectMeta?.name} (ID: ${pid})`);
-        await this.enqueueDiscordNotification(orgId, discordWebhook, 'timesheet_entry', notificationPayload);
-      }
+        { id: pid, ...result.projectChannelMap?.[pid] },
+        data,
+      );
     }
 
     const cycleRange = this.getCycleRangeForWorkDate(workDate);
@@ -1031,6 +1024,115 @@ export class TimesheetsService {
     };
   }
 
+
+  /** Queues the channel posts for one person's day on one project, in place of any still waiting. */
+  private async queueTimesheetPosts(
+    orgId: number,
+    user: { id: number; name?: string | null; email?: string | null; slackId?: string | null },
+    workDate: Date,
+    project: { id: number; name?: string | null; channel?: string | null; discordWebhook?: string | null },
+    work: { hours: number; descriptions: string[] },
+  ) {
+    const db = this.database.connection;
+    const { id: pid, channel, discordWebhook } = project;
+
+    this.logger.log(`Project ${pid} (${project.name}): Slack=${!!channel}, Discord=${!!discordWebhook}`);
+
+    const notificationPayload = {
+      userId: user.id,
+      userName: user.name ?? `User ${user.id}`,
+      userEmail: user.email ?? null,
+      userSlackId: user.slackId ?? null,
+      workDate,
+      workDateFormatted: this.formatDateDDMMYYYY(workDate),
+      projectId: pid,
+      projectName: project.name ?? null,
+      hours: work.hours,
+      description: work.descriptions.join("; "),
+    };
+
+    // Send Slack notification if configured
+    if (channel) {
+      await this.deletePendingTimesheetNotifications(db, orgId, user.id, pid, workDate, 'slack');
+      this.logger.debug(`Enqueueing Slack notification for project ${project.name} (ID: ${pid})`);
+      await this.enqueueSlackNotification(orgId, channel, 'timesheet_entry', notificationPayload);
+    }
+
+    // Send Discord notification if configured
+    if (discordWebhook) {
+      await this.deletePendingTimesheetNotifications(db, orgId, user.id, pid, workDate, 'discord');
+      this.logger.debug(`Enqueueing Discord notification for project ${project.name} (ID: ${pid})`);
+      await this.enqueueDiscordNotification(orgId, discordWebhook, 'timesheet_entry', notificationPayload);
+    }
+  }
+
+  /**
+   * Posts are queued on saving and sent at 9 AM. After an edit, rebuild the waiting ones from the
+   * entries as they are now, so the channel does not get the old text or the wrong project.
+   */
+  private async requeueTimesheetPosts(
+    orgId: number,
+    userId: number,
+    edited: { projectId: number | null; workDate: Date }[],
+    isOwnEdit: boolean,
+  ) {
+    const db = this.database.connection;
+    // People can edit their own entries only until 7 AM. An admin can edit much older days, whose
+    // posts must not go out a second time.
+    let waiting = isOwnEdit;
+    for (const { projectId, workDate } of edited) {
+      if (projectId === null) {
+        continue;
+      }
+      const removed = await this.deletePendingTimesheetNotifications(db, orgId, userId, projectId, workDate);
+      waiting = waiting || removed > 0;
+      if (!waiting) {
+        continue;
+      }
+
+      const entries = await db
+        .select({
+          hours: timesheetEntriesTable.hoursDecimal,
+          description: timesheetEntriesTable.taskDescription,
+          title: timesheetEntriesTable.taskTitle,
+          user: {
+            id: usersTable.id,
+            name: usersTable.name,
+            email: usersTable.email,
+            slackId: usersTable.slackId,
+          },
+          project: {
+            id: projectsTable.id,
+            name: projectsTable.name,
+            channel: projectsTable.slackChannelId,
+            discordWebhook: projectsTable.discordChannelId,
+          },
+        })
+        .from(timesheetEntriesTable)
+        .innerJoin(timesheetsTable, eq(timesheetEntriesTable.timesheetId, timesheetsTable.id))
+        .innerJoin(usersTable, eq(timesheetsTable.userId, usersTable.id))
+        .innerJoin(projectsTable, eq(timesheetEntriesTable.projectId, projectsTable.id))
+        .where(
+          and(
+            eq(timesheetsTable.orgId, orgId),
+            eq(timesheetsTable.userId, userId),
+            eq(timesheetsTable.workDate, workDate),
+            eq(timesheetEntriesTable.projectId, projectId),
+            eq(timesheetEntriesTable.status, 'approved'),
+          ),
+        )
+        .orderBy(asc(timesheetEntriesTable.id));
+
+      if (entries.length > 0) {
+        await this.queueTimesheetPosts(orgId, entries[0].user, workDate, entries[0].project, {
+          hours: entries.reduce((sum, entry) => sum + Number(entry.hours), 0),
+          descriptions: entries
+            .map((entry) => (entry.description || entry.title || '').trim())
+            .filter(Boolean),
+        });
+      }
+    }
+  }
 
   private getPayableDaysForHours(hours: number): number {
     if (hours < 3) {
@@ -3448,9 +3550,11 @@ export class TimesheetsService {
       conditions.push(eq(notificationsTable.channel, channel));
     }
 
-    await db
+    const removed = await db
       .delete(notificationsTable)
-      .where(and(...conditions));
+      .where(and(...conditions))
+      .returning({ id: notificationsTable.id });
+    return removed.length;
   }
 
   private async enqueueSlackNotification(
@@ -4336,6 +4440,18 @@ export class TimesheetsService {
     } catch (error: any) {
       this.logger.warn(`Google sync failed for user ${targetUserId} during update: ${error.message}`);
     }
+
+    const before = { projectId: existingEntry.projectId, workDate: normalizeDate(existingEntry.workDate) };
+    const after = { projectId: updatedEntry.projectId, workDate: targetWorkDate };
+    const moved =
+      before.projectId !== after.projectId ||
+      before.workDate.getTime() !== after.workDate.getTime();
+    await this.requeueTimesheetPosts(
+      orgId,
+      targetUserId,
+      moved ? [before, after] : [after],
+      Boolean(isSelfAction),
+    );
 
     return updatedEntry;
   }
