@@ -18,7 +18,6 @@ import { ConnectorConfig } from '../claude-connector/connector.config';
 import {
   cleanDescription,
   MIN_DESCRIPTION_LENGTH,
-  roundHours,
 } from '../claude-connector/tracker.rules';
 import { describeFault } from '../claude-connector/tracker-tools';
 import {
@@ -29,6 +28,8 @@ import { SlackApi } from './slack-api';
 import {
   Carried,
   checkView,
+  dateText,
+  DAY_CHANGED,
   Draft,
   FIELD,
   formView,
@@ -154,7 +155,7 @@ export class SlackFormService {
       return pointAt(view, {
         description: explain(
           error,
-          'STUB had a problem. Press Next again in a minute.',
+          'STUB is not answering right now. Your text is still here. Press Next again in a minute.',
         ),
       });
     }
@@ -181,7 +182,10 @@ export class SlackFormService {
       response_action: 'update',
       view:
         quick?.view ??
-        waitingView('Saving…', 'type /stub to see what the day has.'),
+        waitingView(
+          'Saving…',
+          'look at this day on the STUB website before you fill it again.',
+        ),
     });
     if (quick) {
       return;
@@ -224,38 +228,57 @@ export class SlackFormService {
           }
           // Save pressed a second time, because the first answer got lost on the way.
           const now = await this.tracker.savedDay(user, draft.date);
-          const { hours, has_text } = onSameProject(now.day, draft);
-          const expected = (carried.project_hours ?? 0) + draft.hours;
-          if (has_text && !carried.has_text && hours === roundHours(expected)) {
+          const { after_saving } = carried;
+          if (
+            after_saving &&
+            after_saving === onSameProject(now.day, draft).now
+          ) {
             return savedOutcome(now, agreed, carried);
           }
-          const changed = 'This day changed after you opened the form.';
-          const preview = await this.tracker.previewDay(user, toDay(draft));
-          return {
-            view: checkView(
+          const preview = await this.tracker
+            .previewDay(user, toDay(draft))
+            .catch((refused) => {
+              if (refused instanceof EntryRefused) {
+                return refused;
+              }
+              throw refused;
+            });
+          if (preview instanceof EntryRefused) {
+            return this.stopped(
+              `${DAY_CHANGED} ${preview.why} Open STUB to see what it has.`,
               draft,
-              preview,
-              carried,
-              `${changed} Check it again, then press Save.`,
-            ),
+            );
+          }
+          return {
+            view: checkView(draft, preview, carried, true),
             message: messageBlocks(
-              `${changed} Type /stub to see what it has now.`,
+              `${DAY_CHANGED} Type /stub to fill it again.`,
               draft.description,
             ),
           };
         }
       });
     } catch (error) {
-      const why = explain(
-        error,
-        'STUB could not confirm that this was saved. Type /stub to see what the day has now ' +
-          'before you try again.',
+      return this.stopped(
+        explain(
+          error,
+          `STUB could not confirm that this was saved. Look at ${dateText(draft.date)} on the STUB ` +
+            'website before you fill it again, so your hours are not added twice.',
+        ),
+        draft,
       );
-      return {
-        view: messageView(why, this.config.siteUrl, draft.description),
-        message: messageBlocks(why, draft.description),
-      };
     }
+  }
+
+  private stopped(why: string, { date, description }: Draft): Outcome {
+    return {
+      view: messageView(
+        why,
+        `${this.config.siteUrl}/?date=${date}`,
+        description,
+      ),
+      message: messageBlocks(why, description),
+    };
   }
 
   private async showForm(
@@ -394,8 +417,15 @@ function explain(error: unknown, otherwise: string): string {
   if (error instanceof ForbiddenException) {
     return 'Your STUB account is not set up yet. Sign in once on the website, then type /stub again.';
   }
+  if (error.message.includes('log in again')) {
+    // STUB says this to new joiners whose details are not complete. Slack has no login.
+    return (
+      'STUB is missing some of your details. Please ask the PnC team to add them, ' +
+      'then sign in on the website and type /stub again.'
+    );
+  }
   return error instanceof EntryRefused
-    ? `Nothing was saved. ${error.why}`
+    ? `Nothing was saved. ${error.why} Type /stub to fill the form again.`
     : error.message;
 }
 

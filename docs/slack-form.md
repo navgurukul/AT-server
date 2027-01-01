@@ -12,15 +12,19 @@ save. Only you see the form.
 Slack does not run commands inside a thread, so type it in the channel itself.
 
 The rules are the website's. Days that can no longer be filled are not in the list, hours are added to what
-the day already has, and the project's channel gets its usual post at 9 AM. Correcting or deleting an entry
-is done on the website.
+the day already has, and the project's channel gets its usual post at 9 AM. A saved entry cannot be changed
+or deleted from Slack. An admin does that on the website, and people who have Claude can correct their own
+entry there until 7 AM the next day.
 
 ## Set it up
 
 It needs a small Slack app of its own. Do not add this to NavG: an app has one address for button presses
 and one for messages, and another service already answers messages sent to NavG.
 
-1. Open <https://api.slack.com/apps>, choose Create New App, From a manifest, and pick the NavGurukul
+1. Put this code live. Nothing changes yet: without the two values from step 5, the address answers 404.
+2. Type `/stub` in a Slack message box. If another app already has that command, rename that one first,
+   because Slack runs only the one that was installed last.
+3. Open <https://api.slack.com/apps>, choose Create New App, From a manifest, and pick the NavGurukul
    workspace. Paste this:
 
    ```yaml
@@ -52,24 +56,27 @@ and one for messages, and another service already answers messages sent to NavG.
      token_rotation_enabled: false
    ```
 
-2. Check that no other app in the workspace already uses `/stub`. Slack runs the one installed last.
-3. Install it to the workspace. A workspace admin may have to approve it.
-4. Put two values in the server's `.env` and restart the server:
+4. Install it to the workspace. A workspace admin may have to approve it. Until step 5 is done, `/stub` shows
+   an error to anyone who types it.
+5. Put two values in the server's `.env` and deploy again, or run `docker compose up -d app`. A plain
+   `docker compose restart` does not read new values.
 
    | Setting | Where it is in the Slack app |
    | --- | --- |
    | `STUB_SLACK_SIGNING_SECRET` | Basic Information, Signing Secret |
-   | `STUB_SLACK_BOT_TOKEN` | OAuth & Permissions, Bot User OAuth Token |
+   | `STUB_SLACK_BOT_TOKEN` | OAuth & Permissions, Bot User OAuth Token. It is there after step 4 |
 
-Without both, the address answers 404 and nothing else changes, so the code can go live first. To switch
-it off later, remove them and restart.
+6. Try it with one real account, on a phone too. Fill in real work for today, because the project's channel
+   gets it at 9 AM and only an admin can delete it. Go up to the lifeline box for a past day and press Cancel,
+   and try `/stub` with a `&` in the text. If everybody is told that STUB could not find a confirmed email,
+   Slack is not sending `is_email_confirmed`.
 
-5. Try it once with a real account, on a phone too: an entry for today, a past day up to the lifeline box,
-   and `/stub` with a `&` in the text. If everybody is told that STUB could not find a confirmed email, Slack
-   is not sending `is_email_confirmed`.
+To switch it off later, remove the two values, deploy again, and delete the app in Slack, or `/stub` stays in
+the list and shows an error.
 
-The app cannot read or send messages. Slack lets it look up the workspace's members and their emails, and it
-uses that only for the person who typed `/stub`.
+The app cannot read messages or post in channels. It can only answer the person who typed `/stub`, and only
+they see that. Slack lets it look up the workspace's members and their emails, and it uses that only for the
+same person.
 
 ## How it works
 
@@ -91,20 +98,24 @@ the STUB account with that email. People from other organisations in shared chan
 `slack_id` column is not used, because some ids in it are wrong or belong to two people. Access is checked
 at every step, so somebody who leaves or is suspended is stopped at once.
 
-**Saving once.** The form remembers how many hours the day had. If that changed before Save, nothing is
-saved and the person sees the day as it is now. If that very entry is what was added, Save was pressed
-twice, so the person just sees that it is saved. When the project already had the same words, that cannot be
-told apart, so the person sees the day and decides.
+**Saving once.** The form remembers how many hours the day had and what the project's entry will be after
+saving. If the day changed before Save, nothing is saved and the person sees the day as it is now. If the
+project's entry is exactly what this save would have made, Save was pressed twice, so the person just sees
+that it is saved. When the project already had the same words, that cannot be told apart, so the person sees
+the day and decides.
 
 **Slow moments.** Slack waits three seconds for an answer. A save that takes longer shows "Saving…" and then
-the result, or a private message if the form was closed.
+the result. If the form was closed, the result comes as a private message, which Slack allows for 30 minutes
+after `/stub`.
 
 ## If something goes wrong
 
 | What you see | Why |
 | --- | --- |
 | "STUB has no account for ..." | The email on the Slack profile is not the one in STUB |
+| "could not find a confirmed NavGurukul email" | The Slack account has no confirmed email, or is from another organisation |
 | "Your STUB account is not set up yet" | That person has never signed in on the website |
-| "/stub failed with the error ..." | The server is down, in maintenance, or has the wrong signing secret |
+| "STUB is missing some of your details" | A new joiner whose joining date or employment type is not in STUB yet |
+| "/stub failed with the error ...", or Slack's own error on Next or Save | The server is down, in maintenance, or has the wrong signing secret |
 | "STUB could not open the form", for everybody | See the server's log for Slack's reason. Slack refuses a form above 250,000 characters, which is about 2,000 active projects |
-| "STUB had a problem" or "could not confirm" | See the server's log. Each step writes one `SlackForm` line with the user id and outcome, never what was written |
+| "STUB had a problem", "is not answering" or "could not confirm" | See the server's log. Each step writes one `SlackForm` line with the user id and outcome, never what was written |

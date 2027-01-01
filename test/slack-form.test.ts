@@ -38,9 +38,9 @@ const asha = {
   orgId: 1,
   email: 'asha@example.org',
   name: 'Asha',
-  permissions: ['timesheet:view:self', 'timesheet:edit:self', 'project:view'],
 };
-let access: boolean;
+let noAccess: string | undefined;
+let permissions: string[];
 let isBroken: boolean;
 let readTakesMs: number;
 let saveTakesMs: number;
@@ -129,15 +129,20 @@ const projects: [id: number, name: string, department: string][] = [
   [21, 'Website', 'Tech'],
   [22, 'Ad-hoc tasks', 'Operations'],
 ];
+const CLOSED = '23';
 const connection = drizzle(async (query, params) => {
-  if (query.includes('left join "departments"')) {
-    return { rows: projects };
-  }
   if (query.includes('from "projects"')) {
-    return { rows: projects.filter(([id]) => params.includes(id)) };
+    const found = params.includes('active')
+      ? projects
+      : [...projects, [Number(CLOSED), 'Old website', 'Tech']];
+    return {
+      rows: query.includes('left join "departments"')
+        ? found
+        : found.filter(([id]) => params.includes(id)),
+    };
   }
   if (query.includes('from "leave_requests"')) {
-    return { rows: leaves };
+    return { rows: params.includes(asha.id) ? leaves : [] };
   }
   if (query.includes('"users"."email" =')) {
     return { rows: params.includes(asha.email) ? [[asha.id]] : [] };
@@ -168,10 +173,10 @@ const connection = drizzle(async (query, params) => {
       provide: AuthService,
       useValue: {
         loadActiveUser: async (id: number) => {
-          if (!access) {
-            throw new UnauthorizedException('Account suspended.');
+          if (noAccess) {
+            throw new UnauthorizedException(noAccess);
           }
-          return id === asha.id ? asha : null;
+          return id === asha.id ? { ...asha, permissions } : null;
         },
       },
     },
@@ -224,7 +229,8 @@ before(async () => {
   address = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/slack`;
 });
 beforeEach(() => {
-  access = true;
+  noAccess = undefined;
+  permissions = ['timesheet:view:self', 'timesheet:edit:self', 'project:view'];
   hours = {};
   texts = {};
   logs = '';
@@ -467,7 +473,7 @@ test('a day that starts to cost a lifeline while the form is open asks first', a
   );
   const asked = await submit(view);
   assert.equal(saved.length, 0);
-  assert.ok(says(asked.view, 'This day changed'));
+  assert.ok(says(asked.view, 'this day changed'));
   assert.ok(says(asked.view, 'Use 1 of my 3 lifelines'));
 });
 
@@ -485,6 +491,7 @@ test('hours added elsewhere meanwhile are shown before anything is saved', async
 
 test('pressing Save again shows what was saved and adds nothing', async () => {
   const { view } = await next({ hours: 4 });
+  saveTakesMs = 50;
   const both = await Promise.all([submit(view), submit(view)]);
   const later = await submit(view);
   for (const answer of [...both, later]) {
@@ -496,6 +503,20 @@ test('pressing Save again shows what was saved and adds nothing', async () => {
   hours[`${TODAY} ${AD_HOC}`] = 1;
   assert.ok(says((await submit(view)).view, 'now has 5 hours'));
   assert.equal(saved.length, 1);
+
+  // And when the day has no room for it a second time.
+  texts[`${TODAY} ${AD_HOC}`] = 'Replied to mails';
+  const answers = {
+    project: AD_HOC,
+    hours: 1,
+    description: 'Replied to mails',
+  };
+  const full = (await next(answers)).view;
+  await submit(full);
+  const again = (await submit(full)).view;
+  assert.ok(says(again, 'because this day changed'));
+  assert.ok(says(again, 'at most 2 hours a day'));
+  assert.equal(saved.length, 2);
 });
 
 test('"saved" is not said when somebody else added the same hours', async () => {
@@ -519,8 +540,20 @@ test('"saved" is not said when somebody else added the same hours', async () => 
   texts = { [place]: 'Planned the week' };
   const other = await next({ hours: 1 });
   hours[place] = 3;
-  assert.ok(says((await submit(other.view)).view, 'This day changed'));
+  assert.ok(says((await submit(other.view)).view, 'this day changed'));
   assert.equal(saved.length, 0);
+
+  // Two windows on the same empty day, with one text inside the other.
+  for (const longer of ['Code review and release', 'Release, Code review']) {
+    hours = {};
+    texts = {};
+    const first = await next({ hours: 2, description: longer });
+    const second = await next({ hours: 2, description: 'Code review' });
+    assert.equal((await submit(first.view)).view.title.text, 'Saved');
+    const asked = (await submit(second.view)).view;
+    assert.ok(says(asked, 'Nothing was saved just now'));
+    assert.ok(says(asked, 'Website already has this text'));
+  }
 });
 
 test('a "no" from the rules points at the field it is about', async () => {
@@ -531,7 +564,7 @@ test('a "no" from the rules points at the field it is about', async () => {
     (await errors({ project: AD_HOC, hours: 2.5, day: YESTERDAY })).hours,
     /at most 2 hours a day/,
   );
-  assert.match((await errors({ project: '99', hours: 1 })).project, /closed/);
+  assert.match((await errors({ project: CLOSED, hours: 1 })).project, /closed/);
   assert.match((await errors({ day: '2026-11-02' })).day, /outside/);
   assert.match(
     (await errors({ description: 'Calls. . . . .' })).description,
@@ -558,6 +591,21 @@ test('no hours on a day inside a leave, even one that is a day off', async () =>
   assert.match((await next({ hours: 6 })).errors.hours, /can take only 5.5/);
 });
 
+test('the form says why a day is not in the list', async () => {
+  leaves = [[TODAY, TODAY, 'approved', 'full_day']];
+  const form = await typeStub();
+  assert.ok(says(form, 'Fri, 1 Jan is not here. There is a full-day leave'));
+  const names = JSON.stringify(fieldsOf(form).project.option_groups);
+  assert.ok(names.includes('Website') && !names.includes('Old website'));
+
+  leaves = [];
+  lifelines = 0;
+  shown = undefined;
+  const noneLeft = await typeStub();
+  assert.equal(fieldsOf(noneLeft).day.options.length, 1);
+  assert.ok(says(noneLeft, 'An empty past day needs one'));
+});
+
 test('a person is found only by the confirmed email of our own workspace', async () => {
   assert.ok(says(await typeStub('OTHER_ORG'), 'could not find'));
   shown = undefined;
@@ -568,10 +616,22 @@ test('a person is found only by the confirmed email of our own workspace', async
 
 test('losing access to STUB stops a form that is already open', async () => {
   const { view } = await next();
-  access = false;
-  const answer = await submit(view);
+  const answers: [() => void, string][] = [
+    [() => (noAccess = 'Account suspended.'), 'Account suspended'],
+    [() => (noAccess = 'Details missing. Please log in again.'), 'PnC team'],
+    [
+      () => {
+        noAccess = undefined;
+        permissions = [];
+      },
+      'Sign in once on the website',
+    ],
+  ];
+  for (const [change, reason] of answers) {
+    change();
+    assert.ok(says((await submit(view)).view, reason));
+  }
   assert.equal(saved.length, 0);
-  assert.ok(says(answer.view, 'Account suspended'));
 });
 
 test('what a person wrote is not lost when something breaks', async () => {
@@ -662,6 +722,7 @@ test("the form keeps to Slack's limits", async () => {
     reply_to: `https://hooks.slack.com/commands/${'x'.repeat(100)}`,
     draft,
     hours_already_logged: 11.5,
+    after_saving: 'x'.repeat(20),
     uses_lifeline: false,
   };
   assert.ok(pack(carried).length <= 3000);
@@ -672,6 +733,7 @@ test("the form keeps to Slack's limits", async () => {
     name: `${index} ${'name '.repeat(30)}`,
     department: 'Tech',
   }));
+  many[0] = { project_id: 1, name: ' ', department: 'Tech' };
   const tracker = {
     days: [{ date: TODAY, can_add_hours: true, kind: 'working day' }],
   };
@@ -688,6 +750,7 @@ test("the form keeps to Slack's limits", async () => {
   const options = groups.flatMap((group: any) => group.options);
   assert.equal(new Set(options.map((o: any) => o.value)).size, 250);
   assert.ok(options.every((o: any) => o.text.text.length <= 75));
+  assert.ok(options.every((o: any) => o.text.text.trim()));
   // Somebody with one project gets it filled in.
   assert.equal(initial_option.value, '6');
 });
