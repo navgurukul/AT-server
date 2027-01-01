@@ -47,6 +47,8 @@ export interface Carried {
   hours_already_logged?: number;
   /** The part of those hours that is on the draft's project. */
   project_hours?: number;
+  /** That project already had this text, so finding it again does not show that this was saved. */
+  has_text?: boolean;
   uses_lifeline?: boolean;
 }
 
@@ -156,6 +158,7 @@ export function checkView(
       draft,
       hours_already_logged: day.logged_hours,
       project_hours: before.hours,
+      has_text: before.has_text,
       uses_lifeline: day.uses_lifeline,
     }),
     blocks: [

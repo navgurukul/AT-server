@@ -226,7 +226,7 @@ export class SlackFormService {
           const now = await this.tracker.savedDay(user, draft.date);
           const { hours, has_text } = onSameProject(now.day, draft);
           const expected = (carried.project_hours ?? 0) + draft.hours;
-          if (has_text && hours === roundHours(expected)) {
+          if (has_text && !carried.has_text && hours === roundHours(expected)) {
             return savedOutcome(now, agreed, carried);
           }
           const changed = 'This day changed after you opened the form.';

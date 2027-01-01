@@ -500,9 +500,14 @@ test('"saved" is not said when somebody else added the same hours', async () => 
   const { view } = await next({ hours: 1 });
   assert.ok(says(view, 'Website already has this text'));
 
-  hours[`${TODAY} ${AD_HOC}`] = 1;
-  const asked = await submit(view);
-  assert.equal(asked.view.title.text, 'Check and save');
+  // On another project, and on the same one.
+  for (const place of [`${TODAY} ${AD_HOC}`, `${TODAY} ${WEBSITE}`]) {
+    hours[place] = (hours[place] ?? 0) + 1;
+    const asked = await submit(view);
+    assert.equal(asked.view.title.text, 'Check and save');
+    assert.ok(says(asked.view, 'Website already has this text'));
+    hours[place] -= 1;
+  }
   assert.equal(saved.length, 0);
 
   hours = { [place]: 2 };
