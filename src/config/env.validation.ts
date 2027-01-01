@@ -19,4 +19,7 @@ export const envValidationSchema = Joi.object({
   CLAUDE_CONNECTOR_SITE_URL: Joi.string()
     .uri({ scheme: ['http', 'https'] })
     .default('https://stub.navgurukul.org'),
+  // The STUB app in Slack (docs/slack-form.md). Without both, /stub is switched off.
+  STUB_SLACK_SIGNING_SECRET: Joi.string().allow('').optional(),
+  STUB_SLACK_BOT_TOKEN: Joi.string().allow('').optional(),
 });

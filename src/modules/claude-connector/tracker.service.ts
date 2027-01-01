@@ -38,10 +38,13 @@ const HOUR_MS = 60 * 60 * 1000;
 const MAX_CHANGES_PER_HOUR = 60;
 const RECENT_PROJECTS = 10;
 
-export interface SaveDayInput {
+export interface DayInput {
   date: string;
-  hours_already_logged: number;
   entries: { project_id: number; hours: number; description: string }[];
+}
+
+export interface SaveDayInput extends DayInput {
+  hours_already_logged: number;
   use_lifeline?: boolean;
 }
 
@@ -52,8 +55,19 @@ export interface CorrectEntryInput {
   description?: string;
 }
 
+/** A "no" from STUB's rules, with the part of the entry it is about, so a form can point at it. */
+export class EntryRefused extends BadRequestException {
+  constructor(
+    readonly about: 'day' | 'hours' | 'project' | 'lifeline',
+    readonly why: string,
+    nextStepForClaude = '',
+  ) {
+    super(`Nothing was saved. ${why} ${nextStepForClaude}`.trim());
+  }
+}
+
 /**
- * What Claude can do with a person's tracker. Everything is read and saved through
+ * What Claude and the Slack form can do with a person's tracker. Everything is read and saved through
  * TimesheetsService, always as the signed-in person, so the website's rules, lifelines, comp-off
  * and channel posts all apply. Admins get no extra rights here.
  */
@@ -69,15 +83,19 @@ export class TrackerService {
   ) {}
 
   async getTracker(user: AuthenticatedUser, cycle: 'current' | 'previous') {
-    this.requirePermission(user, ['timesheet:view', 'timesheet:view:self']);
-
-    if (cycle === 'previous') {
-      const { period, days } = await this.loadPreviousCycle(user);
-      return {
-        salary_cycle: period.cycleLabel,
-        days: days.map((day) => this.describe(day)),
-      };
+    if (cycle === 'current') {
+      return this.getCurrentTracker(user);
     }
+    this.requirePermission(user, ['timesheet:view', 'timesheet:view:self']);
+    const { period, days } = await this.loadPreviousCycle(user);
+    return {
+      salary_cycle: period.cycleLabel,
+      days: days.map((day) => this.describe(day)),
+    };
+  }
+
+  async getCurrentTracker(user: AuthenticatedUser) {
+    this.requirePermission(user, ['timesheet:view', 'timesheet:view:self']);
 
     const { facts, label, lifelinesPerCycle, dateOfJoining, days } =
       await this.loadCurrentCycle(user);
@@ -164,46 +182,34 @@ export class TrackerService {
     };
   }
 
+  /** What saving this would do, after every check that saving makes. Nothing is saved. */
+  async previewDay(user: AuthenticatedUser, input: DayInput) {
+    this.requirePermission(user, ['timesheet:edit:self']);
+    const { day, hours, projects, facts } = await this.checkDay(
+      user,
+      input,
+      new Date(),
+    );
+    return { day, hours, projects, lifelines_left: facts.lifelinesLeft };
+  }
+
   saveDay(user: AuthenticatedUser, input: SaveDayInput) {
     this.requirePermission(user, ['timesheet:edit:self']);
 
     return this.oneAtATime(user.id, async () => {
       const now = new Date();
-      const { days, facts } = await this.loadCurrentCycle(user, now);
-      const day = days.find(({ date }) => date === input.date);
-      if (!day) {
-        throw new BadRequestException(
-          'Nothing was saved. This day is outside the current salary cycle.',
-        );
-      }
-      if (roundHours(input.hours_already_logged) !== day.logged_hours) {
-        throw new ConflictException(
-          `Nothing was saved. ${day.date} has ${day.logged_hours} hours logged, not ` +
-            `${input.hours_already_logged}. This work may be saved already. The day now has: ` +
-            JSON.stringify(day.entries),
-        );
-      }
-      if (!day.can_add_hours) {
-        throw new BadRequestException(`Nothing was saved. ${day.why_not}`);
-      }
-      const hours = roundHours(
-        input.entries.reduce((sum, entry) => sum + entry.hours, 0),
-      );
-      if (hours > day.most_hours_to_add) {
-        throw new BadRequestException(
-          `Nothing was saved. These entries add ${hours} hours, and ${day.date} can take ` +
-            `${day.most_hours_to_add} more.`,
-        );
-      }
-      await this.requireActiveProjects(
+      const { day, facts } = await this.checkDay(
         user,
-        input.entries.map((entry) => entry.project_id),
+        input,
+        now,
+        input.hours_already_logged,
       );
       if (day.uses_lifeline && !input.use_lifeline) {
-        throw new BadRequestException(
-          `Nothing was saved. ${day.date} is a past day, so saving it uses 1 of the ` +
-            `${facts.lifelinesLeft} lifelines left in this salary cycle. Ask the person, and if ` +
-            'they agree call this again with use_lifeline set to true.',
+        throw new EntryRefused(
+          'lifeline',
+          `${day.date} is a past day, so saving it uses 1 of the ` +
+            `${facts.lifelinesLeft} lifelines left in this salary cycle.`,
+          'Ask the person, and if they agree call this again with use_lifeline set to true.',
         );
       }
 
@@ -276,7 +282,62 @@ export class TrackerService {
     });
   }
 
-  private async savedDay(user: AuthenticatedUser, date: string) {
+  private async checkDay(
+    user: AuthenticatedUser,
+    input: DayInput,
+    now: Date,
+    hoursAlreadyLogged?: number,
+  ) {
+    const { days, facts } = await this.loadCurrentCycle(user, now);
+    const day = days.find(({ date }) => date === input.date);
+    if (!day) {
+      throw new EntryRefused(
+        'day',
+        'This day is outside the current salary cycle.',
+      );
+    }
+    if (
+      hoursAlreadyLogged !== undefined &&
+      roundHours(hoursAlreadyLogged) !== day.logged_hours
+    ) {
+      throw new ConflictException(
+        `Nothing was saved. ${day.date} has ${day.logged_hours} hours logged, not ` +
+          `${hoursAlreadyLogged}. This work may be saved already. The day now has: ` +
+          JSON.stringify(day.entries),
+      );
+    }
+    if (!day.can_add_hours) {
+      throw new EntryRefused('day', day.why_not);
+    }
+    const hours = roundHours(
+      input.entries.reduce((sum, entry) => sum + entry.hours, 0),
+    );
+    if (hours > day.most_hours_to_add) {
+      throw new EntryRefused(
+        'hours',
+        `This adds ${hours} hours, and the day can take only ${day.most_hours_to_add} more.`,
+      );
+    }
+    const projects = await this.requireActiveProjects(
+      user,
+      input.entries.map((entry) => entry.project_id),
+    );
+    const adHoc = projects.find(({ name }) => name === AD_HOC_PROJECT);
+    const adHocHours = [...day.entries, ...input.entries]
+      .filter((entry) => entry.project_id === adHoc?.id)
+      .reduce((sum, entry) => sum + entry.hours, 0);
+    if (adHoc && adHocHours > MAX_AD_HOC_HOURS) {
+      throw new EntryRefused(
+        'hours',
+        `${AD_HOC_PROJECT} can take at most ${MAX_AD_HOC_HOURS} hours a day, and this would ` +
+          `make it ${roundHours(adHocHours)}.`,
+      );
+    }
+    return { day, hours, projects, facts };
+  }
+
+  /** The day as it is saved now. */
+  async savedDay(user: AuthenticatedUser, date: string) {
     const { days, facts } = await this.loadCurrentCycle(user);
     return {
       saved: true,
@@ -396,7 +457,7 @@ export class TrackerService {
 
   private async requireActiveProjects(user: AuthenticatedUser, ids: number[]) {
     const found = await this.database.connection
-      .select({ id: projectsTable.id })
+      .select({ id: projectsTable.id, name: projectsTable.name })
       .from(projectsTable)
       .where(
         and(
@@ -408,11 +469,13 @@ export class TrackerService {
     const active = new Set(found.map(({ id }) => id));
     const missing = ids.filter((id) => !active.has(id));
     if (missing.length > 0) {
-      throw new BadRequestException(
-        `Nothing was saved. These are not active projects: ${missing.join(', ')}. ` +
-          'Use list_projects to find the right ones.',
+      throw new EntryRefused(
+        'project',
+        'This project is closed. Pick another.',
+        `Not active: ${missing.join(', ')}. Use list_projects to find the right ones.`,
       );
     }
+    return found;
   }
 
   private requirePermission(user: AuthenticatedUser, anyOf: string[]) {

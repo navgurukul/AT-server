@@ -13,6 +13,7 @@ export const MAX_HOURS_WITH_HALF_DAY_LEAVE = 5.5;
 export const PAST_WORKING_DAYS = 3;
 export const AD_HOC_PROJECT = 'Ad-hoc tasks';
 export const MAX_AD_HOC_HOURS = 2;
+export const MIN_DESCRIPTION_LENGTH = 10;
 
 const LOCKED_STATES = ['submitted', 'approved', 'locked'];
 
@@ -131,4 +132,13 @@ export function dayStatus(
 /** Hours are stored with two decimals; this keeps 0.1 + 0.2 from becoming 0.30000000000000004. */
 export function roundHours(hours: number): number {
   return Math.round(hours * 100) / 100;
+}
+
+/** Postgres cannot store \0. STUB joins a day's descriptions with commas, so no full stops at the end. */
+export function cleanDescription(text: string): string {
+  return text
+    .split('\0')
+    .join('')
+    .trim()
+    .replace(/[.\s]+$/, '');
 }

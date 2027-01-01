@@ -1,5 +1,6 @@
 import { INestApplication, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 
 import { AppModule } from './app.module';
@@ -51,7 +52,12 @@ async function bootstrap() {
 
   await closeExistingApp();
 
-  const app = await NestFactory.create(AppModule);
+  // Slack signs the exact bytes it sends, so its requests are checked against the raw body.
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    rawBody: true,
+  });
+  // Slack sends the whole form back with each answer, and a long project list passes the usual 100 kB.
+  app.useBodyParser('urlencoded', { extended: true, limit: '1mb' });
   globalState.__nestApp__ = app;
 
   // --- FIX 1: Enable CORS for your frontend ---

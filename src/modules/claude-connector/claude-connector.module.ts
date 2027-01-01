@@ -15,5 +15,6 @@ import { TrackerService } from './tracker.service';
   imports: [AuthModule, TimesheetsModule, JwtModule.register({})],
   controllers: [OAuthController, McpController],
   providers: [ConnectorConfig, ConnectorTokens, TrackerService],
+  exports: [ConnectorConfig, TrackerService],
 })
 export class ClaudeConnectorModule {}
