@@ -93,7 +93,8 @@ at every step, so somebody who leaves or is suspended is stopped at once.
 
 **Saving once.** The form remembers how many hours the day had. If that changed before Save, nothing is
 saved and the person sees the day as it is now. If that very entry is what was added, Save was pressed
-twice, so the person just sees that it is saved.
+twice, so the person just sees that it is saved. When the project already had the same words, that cannot be
+told apart, so the person sees the day and decides.
 
 **Slow moments.** Slack waits three seconds for an answer. A save that takes longer shows "Saving…" and then
 the result, or a private message if the form was closed.
@@ -105,4 +106,5 @@ the result, or a private message if the form was closed.
 | "STUB has no account for ..." | The email on the Slack profile is not the one in STUB |
 | "Your STUB account is not set up yet" | That person has never signed in on the website |
 | "/stub failed with the error ..." | The server is down, in maintenance, or has the wrong signing secret |
+| "STUB could not open the form", for everybody | See the server's log for Slack's reason. Slack refuses a form above 250,000 characters, which is about 2,000 active projects |
 | "STUB had a problem" or "could not confirm" | See the server's log. Each step writes one `SlackForm` line with the user id and outcome, never what was written |

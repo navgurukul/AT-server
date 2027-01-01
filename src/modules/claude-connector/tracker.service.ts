@@ -7,12 +7,17 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray } from 'drizzle-orm';
 
 import { AuthenticatedUser } from '../../common/types/authenticated-user.interface';
 import { SalaryCycleUtil } from '../../common/utils/salary-cycle.util';
 import { DatabaseService } from '../../database/database.service';
-import { departmentsTable, projectsTable, usersTable } from '../../db/schema';
+import {
+  departmentsTable,
+  leaveRequestsTable,
+  projectsTable,
+  usersTable,
+} from '../../db/schema';
 import {
   getHourInIST,
   getTodayInIST,
@@ -35,6 +40,7 @@ type Dashboard = Awaited<ReturnType<TimesheetsService['getMonthlyDashboard']>>;
 type DashboardDay = Dashboard['days'][number];
 
 const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const MAX_CHANGES_PER_HOUR = 60;
 const RECENT_PROJECTS = 10;
 
@@ -348,8 +354,9 @@ export class TrackerService {
   }
 
   private async loadCurrentCycle(user: AuthenticatedUser, now = new Date()) {
-    const [dashboard, lifelines, [person]] = await Promise.all([
-      this.loadDashboard(user, SalaryCycleUtil.getCurrentSalaryCycle(now)),
+    const cycle = SalaryCycleUtil.getCurrentSalaryCycle(now);
+    const [dashboard, lifelines, [person], leaves] = await Promise.all([
+      this.loadDashboard(user, cycle),
       this.timesheets.getCurrentCycleBackfill({
         orgId: user.orgId,
         userId: user.id,
@@ -361,6 +368,23 @@ export class TrackerService {
         })
         .from(usersTable)
         .where(eq(usersTable.id, user.id)),
+      this.database.connection
+        .select({
+          from: leaveRequestsTable.startDate,
+          to: leaveRequestsTable.endDate,
+          state: leaveRequestsTable.state,
+          durationType: leaveRequestsTable.durationType,
+        })
+        .from(leaveRequestsTable)
+        .where(
+          and(
+            eq(leaveRequestsTable.userId, user.id),
+            gte(
+              leaveRequestsTable.endDate,
+              new Date(cycle.start.getTime() - DAY_MS),
+            ),
+          ),
+        ),
     ]);
 
     const facts: CycleFacts = {
@@ -384,9 +408,16 @@ export class TrackerService {
             day.timesheet.createdAt,
             now,
           );
+        // The dashboard leaves out the days off inside a leave, but STUB takes no hours on them.
+        const date = new Date(day.date);
+        const leave = activeLeave([
+          ...(day.leaves?.entries ?? []),
+          ...leaves.filter(({ from, to }) => from <= date && date <= to),
+        ]);
         return {
           ...this.describe(
             day,
+            leave,
             editable && !isLocked(day.timesheet?.state ?? ''),
           ),
           ...dayStatus(
@@ -398,7 +429,7 @@ export class TrackerService {
                 hours: day.timesheet.totalHours,
                 editable,
               },
-              leave: activeLeave(day)?.duration ?? null,
+              leave: leave?.duration ?? null,
             },
             facts,
             earliest,
@@ -429,8 +460,11 @@ export class TrackerService {
   }
 
   /** One day as Claude sees it. The reason and type of a leave are private, so they stay out. */
-  private describe(day: DashboardDay, canEdit = false) {
-    const leave = activeLeave(day);
+  private describe(
+    day: DashboardDay,
+    leave = activeLeave(day.leaves?.entries ?? []),
+    canEdit = false,
+  ) {
     return {
       date: day.date,
       weekday: weekday(day.date),
@@ -514,8 +548,8 @@ export class TrackerService {
 }
 
 /** Pending leave counts too: STUB refuses hours on a day with a pending full-day leave. */
-function activeLeave(day: DashboardDay) {
-  const active = (day.leaves?.entries ?? []).filter(({ state }) =>
+function activeLeave(leaves: { state: string; durationType: string }[]) {
+  const active = leaves.filter(({ state }) =>
     ['approved', 'pending'].includes(state),
   );
   for (const duration of ['full_day', 'half_day'] as const) {

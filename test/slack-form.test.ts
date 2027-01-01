@@ -49,6 +49,7 @@ let hours: Record<string, number>;
 let texts: Record<string, string>;
 let logs: string;
 let lifelines: number;
+let leaves: [from: string, to: string, state: string, duration: string][];
 let saved: { userId: number; payload: any }[];
 
 const slackUser = (
@@ -134,6 +135,9 @@ const connection = drizzle(async (query, params) => {
   }
   if (query.includes('from "projects"')) {
     return { rows: projects.filter(([id]) => params.includes(id)) };
+  }
+  if (query.includes('from "leave_requests"')) {
+    return { rows: leaves };
   }
   if (query.includes('"users"."email" =')) {
     return { rows: params.includes(asha.email) ? [[asha.id]] : [] };
@@ -225,6 +229,7 @@ beforeEach(() => {
   texts = {};
   logs = '';
   lifelines = 3;
+  leaves = [];
   saved = [];
   shown = undefined;
   slackRefuses = undefined;
@@ -533,6 +538,24 @@ test('a "no" from the rules points at the field it is about', async () => {
     /10/,
   );
   assert.match((await errors({ hours: 1.25 })).hours, /Pick/);
+});
+
+test('no hours on a day inside a leave, even one that is a day off', async () => {
+  const offered = async () => {
+    shown = undefined;
+    const { options } = fieldsOf(await typeStub()).day;
+    return options.map((option: any) => option.value);
+  };
+  leaves = [[YESTERDAY, TODAY, 'approved', 'full_day']];
+  assert.deepEqual(await offered(), ['2026-12-30', '2026-12-29']);
+  leaves = [[YESTERDAY, YESTERDAY, 'pending', 'full_day']];
+  assert.deepEqual(await offered(), [TODAY, '2026-12-30', '2026-12-29']);
+  leaves = [[YESTERDAY, YESTERDAY, 'rejected', 'full_day']];
+  assert.equal((await offered()).length, 4);
+
+  leaves = [[TODAY, TODAY, 'approved', 'half_day']];
+  shown = undefined;
+  assert.match((await next({ hours: 6 })).errors.hours, /can take only 5.5/);
 });
 
 test('a person is found only by the confirmed email of our own workspace', async () => {
