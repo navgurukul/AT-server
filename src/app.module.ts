@@ -27,6 +27,7 @@ import { PayrollModule } from './modules/payroll/payroll.module';
 import { ProjectsModule } from './modules/projects/projects.module';
 import { RbacModule } from './modules/rbac/rbac.module';
 import { ReportsModule } from './modules/reports/reports.module';
+import { SlackModule } from './modules/slack/slack.module';
 import { TimesheetsModule } from './modules/timesheets/timesheets.module';
 import { UsersModule } from './modules/users/users.module';
 import { LeaveAllocationModule } from './modules/leave-allocation/leave-allocation.module';
@@ -59,6 +60,7 @@ import { LeaveAllocationModule } from './modules/leave-allocation/leave-allocati
     DepartmentsModule,
     LeaveAllocationModule,
     ClaudeConnectorModule,
+    SlackModule,
   ],
   controllers: [AppController],
   providers: [

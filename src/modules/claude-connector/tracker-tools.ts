@@ -3,7 +3,12 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { AuthenticatedUser } from '../../common/types/authenticated-user.interface';
-import { MAX_HOURS_PER_DAY, MIN_HOURS_PER_ENTRY } from './tracker.rules';
+import {
+  cleanDescription,
+  MAX_HOURS_PER_DAY,
+  MIN_DESCRIPTION_LENGTH,
+  MIN_HOURS_PER_ENTRY,
+} from './tracker.rules';
 import { TrackerService } from './tracker.service';
 
 const logger = new Logger('ClaudeConnector');
@@ -32,9 +37,8 @@ const hours = z
   .describe('Hours spent, in steps of half an hour.');
 const description = z
   .string()
-  // Postgres cannot store \0. STUB joins a day's descriptions with commas, so no full stop at the end.
-  .overwrite((text) => text.split('\0').join('').trim().replace(/\.+$/, ''))
-  .min(10)
+  .overwrite(cleanDescription)
+  .min(MIN_DESCRIPTION_LENGTH)
   .max(1000)
   .describe(
     'What was done, in one or two plain sentences. It is posted in the project channel, so nothing private.',
